@@ -505,14 +505,6 @@ int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 		goto free_map;
 	}
 
-	ret = mmu_interval_notifier_insert_locked(&mapp->notifier,
-						  mm, addr, len,
-						  &amdxdna_hmm_ops);
-	if (ret) {
-		XDNA_ERR(xdna, "Insert mmu notifier failed, ret %d", ret);
-		goto free_pfns;
-	}
-
 	mapp->range.notifier = &mapp->notifier;
 	mapp->range.start = addr;
 	mapp->range.end = addr + len;
@@ -530,6 +522,14 @@ int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 	mapp->abo = abo;
 	kref_init(&mapp->refcnt);
 	mutex_init(&mapp->lock);
+
+	ret = mmu_interval_notifier_insert_locked(&mapp->notifier,
+						  mm, addr, len,
+						  &amdxdna_hmm_ops);
+	if (ret) {
+		XDNA_ERR(xdna, "Insert mmu notifier failed, ret %d", ret);
+		goto free_pfns;
+	}
 
 	down_write(&xdna->notifier_lock);
 	if (list_empty(&abo->mem.umap_list))
