@@ -159,7 +159,7 @@ int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp);
 void amdxdna_gem_obj_close(struct drm_gem_object *gobj, struct drm_file *filp);
 int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 			 struct mm_struct *mm,
-			 unsigned long addr, unsigned long len);
+			 unsigned long addr, unsigned long len, bool writable);
 void amdxdna_hmm_unregister(struct amdxdna_gem_obj *abo,
 			    struct mm_struct *mm,
 			    unsigned long addr, unsigned long len);

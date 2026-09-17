@@ -129,12 +129,15 @@ static int amdxdna_ubuf_hmm_register(struct amdxdna_gem_obj *abo,
 				     struct amdxdna_drm_va_entry *va_ent,
 				     u32 num_entries)
 {
+	struct vm_area_struct *vma;
 	int i, ret = 0;
 
 	mmap_write_lock(current->mm);
 
 	for (i = 0; i < num_entries; i++) {
-		ret = amdxdna_hmm_register(abo, current->mm, va_ent[i].vaddr, va_ent[i].len);
+		vma = amdxdna_ubuf_find_vma(&va_ent[i]);
+		ret = amdxdna_hmm_register(abo, current->mm, va_ent[i].vaddr, va_ent[i].len,
+					   vma && (vma->vm_flags & VM_WRITE));
 		if (ret)
 			break;
 	}
