@@ -468,7 +468,7 @@ static void amdxdna_hmm_unreg_work(struct work_struct *work)
 
 int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 			 struct mm_struct *mm,
-			 unsigned long addr, unsigned long len)
+			 unsigned long addr, unsigned long len, bool writable)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
 	struct amdxdna_umap *mapp;
@@ -515,7 +515,17 @@ int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 	mapp->range.notifier = &mapp->notifier;
 	mapp->range.start = addr;
 	mapp->range.end = addr + len;
+	/*
+	 * Access permissions are fixed at registration time. Changing them later
+	 * with mprotect() is not supported: the range keeps requesting the
+	 * original permissions, so the application may see a fault failure
+	 * or an IOMMU fault. @writable comes from the caller's VMA: the mmap()
+	 * path runs before its VMA is linked into the mm, where vma_lookup()
+	 * would not find it.
+	 */
 	mapp->range.default_flags = HMM_PFN_REQ_FAULT;
+	if (writable)
+		mapp->range.default_flags |= HMM_PFN_REQ_WRITE;
 	mapp->abo = abo;
 	kref_init(&mapp->refcnt);
 
@@ -680,7 +690,8 @@ static int amdxdna_gem_obj_mmap(struct drm_gem_object *gobj,
 		 drm_vma_node_offset_addr(&gobj->vma_node), abo->type,
 		 vma->vm_start, gobj->size);
 
-	ret = amdxdna_hmm_register(abo, vma->vm_mm, vma->vm_start, vma->vm_end - vma->vm_start);
+	ret = amdxdna_hmm_register(abo, vma->vm_mm, vma->vm_start, vma->vm_end - vma->vm_start,
+				   vma->vm_flags & VM_WRITE);
 	if (ret)
 		return ret;
 
