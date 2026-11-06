@@ -77,6 +77,7 @@ void TEST_async_error_aie4_io(device::id_type id, std::shared_ptr<device>& sdev,
 void TEST_tdr_timeout_and_abort(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_tdr_partial_chain_abort(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_tdr_not_yet_published_retried(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
+void TEST_tdr_ctx_error_while_busy(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_async_error_multi(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_instr_invalid_addr_io(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_io_latency(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1885,6 +1886,9 @@ std::vector<test_case> test_list {
   },
   test_case{ "PF stays runtime active while VFs exist", {},
     TEST_POSITIVE, {npu3vf}, {amdxdna}, TEST_pf_awake_with_vfs, {}
+  },
+  test_case{ "io test TDR: context error resets one context while another is busy", {},
+    TEST_POSITIVE, {npu3, npu3vf}, {}, TEST_tdr_ctx_error_while_busy, { 8000 }
   },
 };
 

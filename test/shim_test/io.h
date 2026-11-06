@@ -65,9 +65,10 @@ public:
    * verify completion. Caller must have called init_cmd()/sync_before_run() on
    * @hwctx beforehand; this lets a persistent context be kept "warm" by calling
    * run_on_ctx() in a loop without re-creating the context each time.
+   * A non-zero @timeout_ms bounds the wait; expiry throws.
    */
   void
-  run_on_ctx(hw_ctx& hwctx);
+  run_on_ctx(hw_ctx& hwctx, uint32_t timeout_ms = WAIT_CMD_NO_TIMEOUT);
 
   void
   sync_before_run();
