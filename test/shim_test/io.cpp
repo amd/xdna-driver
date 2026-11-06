@@ -1510,14 +1510,16 @@ run_no_check_result()
 
 void
 io_test_bo_set_base::
-run_on_ctx(hw_ctx& hwctx)
+run_on_ctx(hw_ctx& hwctx, uint32_t timeout_ms)
 {
   auto hwq = hwctx.get()->get_hw_queue();
   auto cbo = m_bo_array[IO_TEST_BO_CMD].tbo.get();
 
   reset_cmd_header();
   hwq->submit_command(cbo->get());
-  hwq->wait_command(cbo->get(), WAIT_CMD_NO_TIMEOUT);
+  if (!hwq->wait_command(cbo->get(), timeout_ms))
+    throw std::runtime_error("command did not complete within " +
+      std::to_string(timeout_ms) + " ms");
 
   sync_after_run();
   verify_result();

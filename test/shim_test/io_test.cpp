@@ -17,6 +17,7 @@
 #include "core/include/ert.h"
 #include "xrt/detail/xclbin.h"
 #include "hwq.h"
+#include <atomic>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -31,6 +32,7 @@
 #include <vector>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 #include <csignal>
 #include <dirent.h>
 #include <pthread.h>
@@ -1727,6 +1729,164 @@ TEST_tdr_not_yet_published_retried(device::id_type id, std::shared_ptr<device>& 
     throw std::runtime_error(std::string("recovered submit state=") +
       std::to_string(state) + ", expected COMPLETED=" +
       std::to_string(ERT_CMD_STATE_COMPLETED));
+}
+
+namespace {
+
+/*
+ * Ends the process if a test does not finish in time. The wait timeouts in a
+ * test do not cover a blocked submit, a join on a stuck thread or a context
+ * teardown that never returns; this does. Declare it before the resources it
+ * guards so it is destroyed, and the watch ends, after their teardown.
+ */
+class test_watchdog {
+public:
+  test_watchdog(const char *name, std::chrono::milliseconds limit)
+    : m_thr([this, name, limit] {
+        std::unique_lock<std::mutex> lk(m_lock);
+        if (m_cv.wait_for(lk, limit, [this] { return m_done; }))
+          return;
+        std::cerr << name << ": not finished within " << limit.count()
+                  << " ms, exiting" << std::endl;
+        _exit(EXIT_FAILURE);
+      })
+  {}
+
+  ~test_watchdog()
+  {
+    {
+      std::lock_guard<std::mutex> lk(m_lock);
+      m_done = true;
+    }
+    m_cv.notify_one();
+    m_thr.join();
+  }
+
+private:
+  std::mutex m_lock;
+  std::condition_variable m_cv;
+  bool m_done = false;
+  std::thread m_thr;  // last: starts after the members it uses
+};
+
+} // namespace
+
+/*
+ * A context error resets the faulting context while another context keeps
+ * the device busy. bad_timeout hangs CERT on one context while a second
+ * context keeps completing good jobs. AIE4 has no driver-side TDR, so the
+ * faulting context is reset only through the firmware report: an async event
+ * buffer on classic, a firmware notification on a VF. The faulting job must be
+ * reported ERT_CMD_STATE_TIMEOUT within arg[0] ms, and the busy context must
+ * keep completing jobs while the other context is hung.
+ */
+void
+TEST_tdr_ctx_error_while_busy(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  auto dev = sdev.get();
+  const auto deadline = std::chrono::milliseconds(arg[0]);
+  // Covers submit, the busy thread's join and context teardown, which the
+  // bounded waits below do not.
+  test_watchdog watchdog{__func__, 4 * deadline};
+  hw_ctx bad_ctx{dev, "good"};
+  hw_ctx busy_ctx{dev, "good"};
+
+  async_error_aie4_io_test_bo_set bad{dev, "bad_timeout"};
+  bad.init_cmd(bad_ctx, false);
+  bad.sync_before_run();
+
+  auto good = create_bo_set_for_device(dev, false, "good");
+  good->init_cmd(busy_ctx, false);
+  good->sync_before_run();
+
+  // Bound every wait so a context left stalled by recovery fails the test
+  // instead of hanging it.
+  const auto wait_ms = static_cast<uint32_t>((2 * deadline).count());
+  auto hwq = bad_ctx.get()->get_hw_queue();
+  auto *bad_bo = bad.get_bos()[IO_TEST_BO_CMD].tbo.get();
+  // The driver writes TIMEOUT here when it resets the faulting context. Read
+  // it directly: on AIE4 poll_command() makes a driver round trip and may
+  // complete the command, which belongs to the main thread's wait.
+  auto *bad_pkt = reinterpret_cast<volatile ert_packet *>(bad_bo->map());
+
+  std::atomic<bool> fault_submitted{false};
+  std::atomic<bool> bad_done{false};
+  std::atomic<bool> busy_exited{false};
+  std::atomic<int> busy_runs{0};
+  int busy_runs_in_fault = 0;  // written by the busy thread, read after join
+  std::exception_ptr busy_err;
+
+  // Keep the device busy until the fault is handled. A job counts as progress
+  // during the fault only if it started after the fault was submitted and
+  // finished before the driver marked the faulting command terminal.
+  std::thread busy([&] {
+    try {
+      while (!bad_done) {
+        const bool started_in_fault = fault_submitted;
+        good->run_on_ctx(busy_ctx, wait_ms);
+        busy_runs++;
+        if (started_in_fault && !shim_xdna::ert_cmd_state_is_terminal(bad_pkt->state))
+          busy_runs_in_fault++;
+      }
+    } catch (...) {
+      busy_err = std::current_exception();
+    }
+    busy_exited = true;
+  });
+
+  // Stop and join the busy thread on every exit, including exceptions, so a
+  // joinable std::thread never reaches its destructor and calls std::terminate.
+  struct busy_stopper {
+    std::atomic<bool>& done;
+    std::thread& t;
+    ~busy_stopper() { done = true; if (t.joinable()) t.join(); }
+  } stopper{bad_done, busy};
+
+  // Submit the fault only once the busy context is completing jobs.
+  const auto warmup_end = std::chrono::steady_clock::now() + deadline;
+  while (!busy_runs && !busy_exited && std::chrono::steady_clock::now() < warmup_end)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  if (!busy_runs) {
+    bad_done = true;
+    busy.join();
+    if (busy_err)
+      std::rethrow_exception(busy_err);
+    throw std::runtime_error("busy context completed no job within " +
+      std::to_string(deadline.count()) + " ms, before the fault was submitted");
+  }
+
+  const auto submitted = std::chrono::steady_clock::now();
+  hwq->submit_command(bad_bo->get());
+  fault_submitted = true;
+  if (!hwq->wait_command(bad_bo->get(), wait_ms))
+    throw std::runtime_error("faulting job not reported within " +
+      std::to_string(wait_ms) + " ms: firmware report was not handled");
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - submitted);
+  bad_done = true;
+  busy.join();
+
+  if (busy_err)
+    std::rethrow_exception(busy_err);
+  good->run_on_ctx(busy_ctx, wait_ms);
+
+  if (bad_pkt->state != ERT_CMD_STATE_TIMEOUT)
+    throw std::runtime_error("faulting job state=" +
+      std::to_string(bad_pkt->state) + ", expected TIMEOUT=" +
+      std::to_string(ERT_CMD_STATE_TIMEOUT));
+
+  if (!busy_runs_in_fault)
+    throw std::runtime_error("busy context completed no job while the faulting job was pending");
+
+  if (elapsed > deadline)
+    throw std::runtime_error("faulting job reported after " +
+      std::to_string(elapsed.count()) + " ms, over " +
+      std::to_string(deadline.count()) + " ms: firmware report was not handled");
+
+  bad.verify_result();
+  std::cout << "  faulting job reported TIMEOUT after " << elapsed.count()
+            << " ms, busy context ran " << busy_runs_in_fault
+            << " jobs during the fault" << std::endl;
 }
 
 /*
