@@ -275,7 +275,10 @@ void *amdxdna_gem_vmap(struct amdxdna_gem_obj *abo)
 	void *kva = amdxdna_gem_vmap_try(abo);
 
 	if (IS_ERR(kva)) {
-		XDNA_ERR(xdna, "Vmap bo failed, ret %ld", PTR_ERR(kva));
+		if (PTR_ERR(kva) == -EOPNOTSUPP)
+			XDNA_DBG(xdna, "Vmap bo is not supported");
+		else
+			XDNA_ERR(xdna, "Vmap bo failed, ret %ld", PTR_ERR(kva));
 		return NULL;
 	}
 	return kva;
@@ -602,6 +605,10 @@ static void amdxdna_gem_dev_obj_free(struct drm_gem_object *gobj)
 	amdxdna_gem_destroy_obj(abo);
 }
 
+/*
+ * Mark the umap covering @vma invalid, or every umap of @abo when @vma is NULL,
+ * and queue @abo so the next submit faults the ranges in.
+ */
 static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 				      struct vm_area_struct *vma)
 {
@@ -621,7 +628,9 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 		list_add_tail(&abo->node, &client->bo_invalid_list);
 	abo->mem.map_invalid = true;
 	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
-		if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
+		if (!vma) {
+			mapp->invalid = true;
+		} else if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
 			mapp->invalid = true;
 			break;
 		}
@@ -630,6 +639,11 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 
 	if (client)
 		srcu_read_unlock(&client->hwctx_srcu, srcu_idx);
+}
+
+void amdxdna_mark_map_invalid(struct amdxdna_gem_obj *abo)
+{
+	amdxdna_mark_mapp_invalid(abo, NULL);
 }
 
 static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,
@@ -1177,6 +1191,9 @@ amdxdna_gem_create_ubuf_object(struct drm_device *dev,
 	struct drm_gem_object *gobj;
 	struct dma_buf *dma_buf;
 
+	if (args->type == AMDXDNA_BO_DEV_HEAP || args->type == AMDXDNA_BO_CMD)
+		return ERR_PTR(-EOPNOTSUPP);
+
 	if (copy_from_user(&va_tbl, u64_to_user_ptr(args->vaddr), sizeof(va_tbl))) {
 		XDNA_DBG(xdna, "Access va table failed");
 		return ERR_PTR(-EINVAL);
@@ -1542,40 +1559,14 @@ struct amdxdna_gem_obj *amdxdna_gem_get_obj(struct amdxdna_client *client,
 
 struct sg_table *amdxdna_gem_get_sgt(struct amdxdna_gem_obj *abo)
 {
-	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
-	struct sg_table *sg;
-	int ret;
-
 	if (!is_private_bo(abo))
 		return drm_gem_shmem_get_pages_sgt(&abo->base);
 
+	/* A carveout BO keeps its table; other private BOs have none. */
 	if (abo->mem.sgt)
 		return abo->mem.sgt;
 
-	if (!abo->mem.nr_pages || abo->mem.nr_pages > UINT_MAX)
-		return ERR_PTR(-EINVAL);
-
-	sg = kzalloc_obj(*sg);
-	if (!sg)
-		return ERR_PTR(-ENOMEM);
-
-	ret = sg_alloc_table_from_pages(sg, abo->mem.pages, abo->mem.nr_pages,
-					0, abo->mem.size, GFP_KERNEL);
-	if (ret)
-		goto free_sg;
-
-	ret = dma_map_sgtable(xdna->ddev.dev, sg, DMA_BIDIRECTIONAL, 0);
-	if (ret)
-		goto free_sgt;
-
-	abo->mem.sgt = sg;
-	return sg;
-
-free_sgt:
-	sg_free_table(sg);
-free_sg:
-	kfree(sg);
-	return ERR_PTR(ret);
+	return ERR_PTR(-EINVAL);
 }
 
 int amdxdna_drm_get_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
@@ -1599,9 +1590,9 @@ int amdxdna_drm_get_bo_info_ioctl(struct drm_device *dev, void *data, struct drm
 	args->vaddr = amdxdna_gem_uva(abo);
 	args->xdna_addr = amdxdna_gem_dev_addr(abo);
 
-	if (abo->type != AMDXDNA_BO_DEV)
-		args->map_offset = drm_vma_node_offset_addr(&gobj->vma_node);
-	else
+	/* A ubuf is never mmapped through the device, so it has no offset. */
+	args->map_offset = drm_vma_node_offset_addr(&gobj->vma_node);
+	if (abo->type == AMDXDNA_BO_DEV || !args->map_offset)
 		args->map_offset = AMDXDNA_INVALID_ADDR;
 
 	XDNA_DBG(xdna, "BO hdl %d map_offset 0x%llx vaddr 0x%llx xdna_addr 0x%llx",
@@ -1641,8 +1632,6 @@ static int amdxdna_flush_bo(struct amdxdna_gem_obj *abo, u64 offset, u64 size)
 		drm_clflush_sg(abo->base.sgt);
 	else if (abo->base.pages)
 		drm_clflush_pages(&abo->base.pages[first], nr_pages);
-	else if (abo->mem.pages)
-		drm_clflush_pages(&abo->mem.pages[first], nr_pages);
 	else
 		return -EINVAL;
 
@@ -1706,7 +1695,7 @@ int amdxdna_drm_sync_bo_ioctl(struct drm_device *dev,
 		amdxdna_gem_unpin(abo);
 
 		if (ret) {
-			drm_WARN(&xdna->ddev, 1, "Can not get flush memory");
+			XDNA_DBG(xdna, "Flush BO %d failed, ret %d", args->handle, ret);
 			goto put_obj;
 		}
 	}
