@@ -951,6 +951,7 @@ static int aie4_doorbell_mmap(struct amdxdna_client *client, struct vm_area_stru
  * -----------------------------|-------|-------|--------
  * -> vfs_alive                 | Y(R1) |  -    |   -
  * -> hwctx_suspend_all         |  -    |  Y    |   Y
+ * -> dpt_fw_detach             |  -    |  Y    |   -
  * -> partition_fini            |  -    | Y(R2) |   Y
  * -> teardown_fw               |  Y    |  -    |   Y
  *      -> suspend_fw           |  Y    |  -    |   Y
@@ -1001,6 +1002,7 @@ static int aie4_vf_suspend(struct amdxdna_dev *xdna)
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 	aie4_hwctx_suspend_all(ndev, false);
+	amdxdna_dpt_fw_detach(&ndev->aie);
 	/* when PF and VF both present, PF suspend will do cleanup for all VFs */
 	aie4_mailbox_fini(ndev);
 	/* Drain the pool after the mailbox is torn down, as hw stop does. */
