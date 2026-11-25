@@ -14,6 +14,8 @@
  * opcodes it sends are carried out by amdxdna_mailbox_ve2.c. The transport
  * hooks here ring CERT through an AIE user event, and wake the aie4 cert_comp
  * from the AIE partition's completion callback.
+ *
+ * CERT faults reach aie4_handle_dev_event() through the mailbox.
  */
 
 #include <drm/drm_drv.h>
@@ -155,6 +157,12 @@ static void ve2_mailbox_fini(struct amdxdna_dev_hdl *ndev)
 	aie_destroy_mgmt_chann(&ndev->aie);
 }
 
+/* Arm CERT's opcode deadlock checker with the platform default. */
+static void ve2_config_fw(struct amdxdna_dev_hdl *ndev)
+{
+	aie4_set_cert_timeout(ndev, ndev->cert_timeout_ms);
+}
+
 static int ve2_init(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_dev_hdl *ndev;
@@ -164,9 +172,18 @@ static int ve2_init(struct amdxdna_dev *xdna)
 	if (!ndev)
 		return -ENOMEM;
 
+	ndev->cert_timeout_ms = AIE4_CERT_TIMEOUT_MS;
+
+	/* No report buffers: the pool only provides the fault workqueue. */
+	ret = amdxdna_async_events_alloc(&ndev->aie, 0);
+	if (ret) {
+		XDNA_ERR(xdna, "Allocate async events failed, ret %d", ret);
+		goto xa_fini;
+	}
+
 	ret = ve2_mailbox_init(ndev);
 	if (ret)
-		goto xa_fini;
+		goto events_free;
 
 	ret = ve2_mbox_load_fw(ndev->mbox);
 	if (ret)
@@ -191,6 +208,8 @@ static int ve2_init(struct amdxdna_dev *xdna)
 		goto mbox_fini;
 	}
 
+	ve2_config_fw(ndev);
+
 	ret = aie4_setup_aie(ndev);
 	if (ret)
 		goto mbox_fini;
@@ -213,6 +232,8 @@ static int ve2_init(struct amdxdna_dev *xdna)
 
 mbox_fini:
 	ve2_mailbox_fini(ndev);
+events_free:
+	amdxdna_async_events_free(&ndev->aie);
 xa_fini:
 	aie4_dev_hdl_fini(ndev);
 	return ret;
@@ -229,6 +250,7 @@ static void ve2_fini(struct amdxdna_dev *xdna)
 	aie4_xdna_fini(xdna);
 	ve2_mailbox_fini(ndev);
 	ve2_mbox_release(ndev->mbox);
+	/* Free the pool after the mailbox stops, draining any queued fault. */
 	amdxdna_async_events_free(&ndev->aie);
 	aie4_dev_hdl_fini(ndev);
 }
