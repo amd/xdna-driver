@@ -277,6 +277,21 @@ xrt-smi examine
 
 ## Q&A
 
+### Q: How should an application arrange a private copy of the XRT userspace runtime?
+
+A: Preserve the XRT prefix layout. Put the matching `libxrt_coreutil.so.2`,
+`libxrt_core.so.2`, and `libxrt_driver_xdna.so.2` in the prefix's `lib/`
+directory and resolve the application dependencies from there. With XRT 2.27
+on Linux, locating `libxrt_coreutil.so.2` only solves the initial ELF load.
+XRT also looks up the core and XDNA shim at runtime relative to the detected
+prefix. If XRT reports a missing `<prefix>/lib/libxrt_core.so.2` even though
+the application starts, check the directory layout as well as its ELF search
+path.
+
+Use the kernel driver and firmware installed for the target system. Test the
+application with the system XRT prefix out of its library search path to
+verify that it actually uses the private runtime.
+
 ### Q: I want to debug my application, how to build library with `-g`?
 
 A: We have debug version of library, which is compiled with `-g` option. You can run `./build.sh -debug` or `./build.sh` which should also create debug DEB package.
