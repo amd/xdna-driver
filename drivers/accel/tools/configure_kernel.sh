@@ -467,6 +467,52 @@ static inline void __drmm_workqueue_release(struct drm_device *device, void *res
 #endif
 EOF
 
+# Test dma_buf_map_sgt_unlocked()/dma_buf_unmap_sgt_unlocked() in 7.5+:
+# renamed from dma_buf_map_attachment_unlocked()/dma_buf_unmap_attachment_unlocked()
+try_compile HAVE_7_5_dma_buf_map_sgt_unlocked << 'EOF'
+#include <linux/module.h>
+#include <linux/dma-buf.h>
+int main(void)
+{
+	MODULE_IMPORT_NS("DMA_BUF");
+
+	struct dma_buf_attachment *a = NULL;
+	struct sg_table *b;
+
+	b = dma_buf_map_sgt_unlocked(a, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_sgt_unlocked(a, b, DMA_BIDIRECTIONAL);
+	return 0;
+}
+EOF
+cat >> "$OUT" <<'EOF'
+#ifndef HAVE_7_5_dma_buf_map_sgt_unlocked
+#define dma_buf_map_sgt_unlocked(attach, dir)		\
+	dma_buf_map_attachment_unlocked(attach, dir)
+#define dma_buf_unmap_sgt_unlocked(attach, sgt, dir)	\
+	dma_buf_unmap_attachment_unlocked(attach, sgt, dir)
+#endif
+EOF
+
+# Test dma_fence_init() flags argument in 7.5+:
+# void dma_fence_init(struct dma_fence *fence, const struct dma_fence_ops *ops,
+#		      spinlock_t *lock, u64 context, u64 seqno, unsigned long flags)
+try_compile HAVE_7_5_dma_fence_init_flags << 'EOF'
+#include <linux/dma-fence.h>
+int main(void)
+{
+	dma_fence_init(NULL, NULL, NULL, 0, 0, 0);
+	return 0;
+}
+EOF
+cat >> "$OUT" <<'EOF'
+#ifndef HAVE_7_5_dma_fence_init_flags
+/* Declare the 5-argument dma_fence_init() before the macro hides it. */
+#include <linux/dma-fence.h>
+#define dma_fence_init(fence, ops, lock, context, seqno, flags)	\
+	dma_fence_init(fence, ops, lock, context, seqno)
+#endif
+EOF
+
 # ---- Header trailer ----------------------------------------------------
 
 cat >> "$OUT" <<EOF
