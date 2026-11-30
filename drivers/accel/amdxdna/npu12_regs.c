@@ -60,11 +60,15 @@ static const struct amdxdna_aie_activity npu12_aie_activity = {
 	.resp_tail		= sizeof(u32) * 2,
 };
 
+/* One CERT per column on this 24-column part. */
+#define NPU12_MAX_FW_BUF_UCS	24
+
 const struct amdxdna_dev_info dev_npu12_info = {
 	.default_vbnv	= "RyzenAI-npu12-aie2ps",
 	.device_type	= AMDXDNA_DEV_TYPE_UMQ,
 	.ops		= &aie4_plat_ops,
 	.partition_per_hwctx = true,
+	.max_fw_buf_ucs	= NPU12_MAX_FW_BUF_UCS,
 	.hsa_level2_indirect = true,
 	.fw_feature_tbl	= npu12_fw_feature_table,
 	.cert_feature_tbl = npu12_cert_feature_table,

@@ -13,6 +13,7 @@
 #include <linux/overflow.h>
 #include <linux/pm_runtime.h>
 #include <linux/sched/mm.h>
+#include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/types.h>
 
@@ -2046,7 +2047,8 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 				 const struct amdxdna_fw_buffer_metadata *meta,
 				 u32 size, bool attach)
 {
-	struct aie4_msg_context_config_cert_logging cl = { };
+	struct aie4_msg_context_config_cert_logging *cl __free(kfree) = NULL;
+	struct aie4_msg_context_config_cert_logging none = { };
 	struct amdxdna_hwctx_priv *priv = hwctx->priv;
 	struct amdxdna_client *client = hwctx->client;
 	struct amdxdna_dev *xdna = client->xdna;
@@ -2055,8 +2057,8 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 	u32 prev_size = 0;
 	u64 base_addr;
 	u32 property;
-	u32 seen = 0;	/* uC indices in the descriptor */
-	u32 used = 0;	/* uC indices with a non-empty slice */
+	u64 seen = 0;	/* uC indices in the descriptor */
+	u64 used = 0;	/* uC indices with a non-empty slice */
 	int ret;
 	int i;
 
@@ -2098,7 +2100,7 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 		/* Nothing to remove on a stopped context. */
 		if (priv->hw_ctx_id != CTX_INVALID_ID) {
 			ret = aie4_configure_hw_context_cert_log(ndev, priv->hw_ctx_id,
-								 property, &cl);
+								 property, &none);
 			/* Keep the buffer attached if it was not removed. */
 			if (ret)
 				goto put_obj;
@@ -2112,7 +2114,7 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 		goto put_obj;
 	}
 
-	if (!meta->num_ucs || meta->num_ucs > AIE4_MAX_NUM_CERTS ||
+	if (!meta->num_ucs || meta->num_ucs > xdna->dev_info->max_fw_buf_ucs ||
 	    size < struct_size(meta, uc_info, meta->num_ucs)) {
 		XDNA_ERR(xdna, "Invalid num_ucs %u for size %u", meta->num_ucs, size);
 		ret = -EINVAL;
@@ -2149,23 +2151,29 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 		goto put_obj;
 	}
 
+	cl = kzalloc(struct_size(cl, info, xdna->dev_info->max_fw_buf_ucs), GFP_KERNEL);
+	if (!cl) {
+		ret = -ENOMEM;
+		goto put_obj;
+	}
+
 	for (i = 0; i < meta->num_ucs; i++) {
 		u32 slice_size = meta->uc_info[i].size;
 		u32 index = meta->uc_info[i].index;
 		u32 next_size;
 
-		if (index >= AIE4_MAX_NUM_CERTS) {
+		if (index >= xdna->dev_info->max_fw_buf_ucs) {
 			XDNA_ERR(xdna, "Invalid uc index %u", index);
 			ret = -EINVAL;
 			goto put_obj;
 		}
 
-		if (seen & BIT(index)) {
+		if (seen & BIT_ULL(index)) {
 			XDNA_ERR(xdna, "Duplicate uc index %u", index);
 			ret = -EINVAL;
 			goto put_obj;
 		}
-		seen |= BIT(index);
+		seen |= BIT_ULL(index);
 
 		if (!slice_size)
 			continue;
@@ -2178,9 +2186,9 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 			goto put_obj;
 		}
 
-		cl.info[index].paddr = base_addr + prev_size;
-		cl.info[index].size = slice_size;
-		used |= BIT(index);
+		cl->info[index].paddr = base_addr + prev_size;
+		cl->info[index].size = slice_size;
+		used |= BIT_ULL(index);
 		prev_size = next_size;
 	}
 
@@ -2191,9 +2199,9 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 		goto put_obj;
 	}
 
-	/* cl.info[] is indexed by uC, so cover up to the highest one used. */
-	cl.num = FIELD_PREP(AIE4_MSG_CERT_LOG_NUM, fls(used));
-	ret = aie4_configure_hw_context_cert_log(ndev, priv->hw_ctx_id, property, &cl);
+	/* cl->info[] is indexed by uC, so cover up to the highest one used. */
+	cl->num = FIELD_PREP(AIE4_MSG_CERT_LOG_NUM, fls64(used));
+	ret = aie4_configure_hw_context_cert_log(ndev, priv->hw_ctx_id, property, cl);
 	if (ret)
 		goto put_obj;
 

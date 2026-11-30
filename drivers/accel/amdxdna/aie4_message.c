@@ -11,6 +11,7 @@
 #include <linux/bits.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
+#include <linux/slab.h>
 
 #include "aie.h"
 #include "aie4.h"
@@ -518,17 +519,38 @@ int aie4_force_preemption(struct amdxdna_dev_hdl *ndev, bool enable)
 	return ret;
 }
 
+/* The CONFIGURE_HW_CONTEXT frame size before info[] could grow past the PCI parts' six. */
+static_assert(sizeof(struct aie4_msg_configure_hw_context_req) == 84,
+	      "CONFIGURE_HW_CONTEXT minimum frame size changed");
+
 int aie4_configure_hw_context_cert_log(struct amdxdna_dev_hdl *ndev,
 				       u32 hw_context_id, u32 property,
 				       const struct aie4_msg_context_config_cert_logging *cl)
 {
 	DECLARE_AIE_MSG(aie4_msg_configure_hw_context, AIE4_MSG_OP_CONFIGURE_HW_CONTEXT);
+	struct aie4_msg_configure_hw_context_req *frame __free(kfree) = NULL;
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
+	u32 num = FIELD_GET(AIE4_MSG_CERT_LOG_NUM, cl->num);
+	size_t size;
 	int ret;
 
-	req.hw_context_id = hw_context_id;
-	req.property = property;
-	req.cert_logging = *cl;
+	/*
+	 * Carry exactly @num entries, and never less than the frame the PCI
+	 * parts always sent. The frame is built here because it can be longer
+	 * than the request on the stack.
+	 */
+	size = max(sizeof(req), offsetof(typeof(req), cert_logging.info) +
+		   (size_t)num * sizeof(cl->info[0]));
+	frame = kzalloc(size, GFP_KERNEL);
+	if (!frame)
+		return -ENOMEM;
+
+	frame->hw_context_id = hw_context_id;
+	frame->property = property;
+	frame->cert_logging.num = cl->num;
+	memcpy(frame->cert_logging.info, cl->info, num * sizeof(cl->info[0]));
+	msg.send_data = (u8 *)frame;
+	msg.send_size = size;
 
 	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
 	if (ret)
