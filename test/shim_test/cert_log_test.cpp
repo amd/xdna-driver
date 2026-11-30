@@ -7,6 +7,7 @@
 
 #include "core/include/xrt/detail/xrt_mem.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <iostream>
 #include <map>
@@ -17,9 +18,27 @@
 
 namespace {
 
-constexpr uint32_t aie4_max_num_certs = 6;  // AIE4_MAX_NUM_CERTS in aie4_msg_priv.h
+// Most uCs a debug buffer may name, as the driver enforces it
+// (max_fw_buf_ucs in the part's dev_info): one per column on the platform
+// part, AIE4_CERT_LOG_LEGACY_NUM for the PCI parts.
+constexpr uint32_t aie4_legacy_num_certs = 6;
+constexpr uint32_t aie4_plat_max_num_certs = 24;
 constexpr size_t   payload_bo_size    = 64 * 1024;
 constexpr uint32_t default_slice_size = 4096;
+
+uint32_t
+max_num_ucs(device* dev)
+{
+  return is_platform_part(dev) ? aie4_plat_max_num_certs : aie4_legacy_num_certs;
+}
+
+// Payload BO size that holds @num_slices default slices.
+size_t
+payload_size_for(uint32_t num_slices)
+{
+  return std::max<size_t>(payload_bo_size,
+                          static_cast<size_t>(num_slices) * default_slice_size);
+}
 
 std::unique_ptr<buffer_handle>
 alloc_log_bo(hw_ctx& ctx, size_t size)
@@ -84,14 +103,15 @@ void
 TEST_certlog_multi_uc(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
 {
   hw_ctx ctx{sdev.get()};
-  auto bo = alloc_log_bo(ctx, payload_bo_size);
+  const uint32_t max_ucs = max_num_ucs(sdev.get());
+  auto bo = alloc_log_bo(ctx, payload_size_for(max_ucs));
 
   std::map<uint32_t, size_t> sizes;
-  for (uint32_t i = 0; i < aie4_max_num_certs; i++)
+  for (uint32_t i = 0; i < max_ucs; i++)
     sizes[i] = default_slice_size;
 
   expect_config_ok(bo.get(), ctx.get(), sizes,
-                   "attach LOG (" + std::to_string(aie4_max_num_certs) + " ucs)");
+                   "attach LOG (" + std::to_string(max_ucs) + " ucs)");
   bo->unconfig(ctx.get());
 }
 
@@ -99,14 +119,16 @@ void
 TEST_certlog_num_ucs_overflow(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
 {
   hw_ctx ctx{sdev.get()};
-  auto bo = alloc_log_bo(ctx, payload_bo_size);
+  const uint32_t max_ucs = max_num_ucs(sdev.get());
+  // Big enough for every slice, so only num_ucs can make the driver refuse it.
+  auto bo = alloc_log_bo(ctx, payload_size_for(max_ucs + 1));
 
   std::map<uint32_t, size_t> sizes;
-  for (uint32_t i = 0; i <= aie4_max_num_certs; i++)
+  for (uint32_t i = 0; i <= max_ucs; i++)
     sizes[i] = default_slice_size;
 
   expect_config_err(bo.get(), ctx.get(), sizes, EINVAL,
-                    "num_ucs > AIE4_MAX_NUM_CERTS");
+                    "num_ucs > " + std::to_string(max_ucs));
 }
 
 void
@@ -115,9 +137,10 @@ TEST_certlog_invalid_uc_index(device::id_type id, std::shared_ptr<device>& sdev,
   hw_ctx ctx{sdev.get()};
   auto bo = alloc_log_bo(ctx, payload_bo_size);
 
+  const uint32_t max_ucs = max_num_ucs(sdev.get());
   expect_config_err(bo.get(), ctx.get(),
-                    {{aie4_max_num_certs, default_slice_size}},
-                    EINVAL, "uc_info index out of range");
+                    {{max_ucs, default_slice_size}},
+                    EINVAL, "uc_info index " + std::to_string(max_ucs) + " out of range");
 }
 
 void
