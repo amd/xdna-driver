@@ -44,7 +44,9 @@ static int aie2_max_col = XRS_MAX_COL;
 module_param(aie2_max_col, uint, 0600);
 MODULE_PARM_DESC(aie2_max_col, "Maximum column could be used");
 
-#define DEFAULT_TIME_QUANTUM 30000 /* microseconds */
+static uint time_quantum_us = 30000;
+module_param(time_quantum_us, uint, 0400);
+MODULE_PARM_DESC(time_quantum_us, "Context execution time quantum in microseconds (Default 30000)");
 
 static char *npu_fw[] = {
 	"npu.dev.sbin",
@@ -203,7 +205,7 @@ static int aie2_mgmt_fw_init(struct amdxdna_dev_hdl *ndev)
 		return ret;
 	}
 
-	ret = aie2_update_prop_time_quota(ndev, DEFAULT_TIME_QUANTUM);
+	ret = aie2_update_prop_time_quota(ndev, time_quantum_us);
 	if (ret) {
 		XDNA_ERR(ndev->aie.xdna, "Failed to update execution time quantum");
 		return ret;
