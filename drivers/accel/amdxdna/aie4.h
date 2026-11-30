@@ -73,8 +73,13 @@ struct amdxdna_hwctx_priv {
 	u32                             hw_ctx_id;
 	/* Attached debug buffers, held until removal or fini. */
 	struct amdxdna_gem_obj          *fw_buf_bo[AMDXDNA_FW_BUF_NUM];
-	/* Their configuration, sent again when the context is created. */
-	struct aie4_msg_context_config_cert_logging fw_buf_cl[AMDXDNA_FW_BUF_NUM];
+	/*
+	 * Their CONFIGURE_HW_CONTEXT frames, built on attach and sent as they
+	 * are when the context is created again, so that never allocates.
+	 * Owned by the context and freed with the buffer, as the size follows
+	 * the device's uC count.
+	 */
+	struct aie4_msg_configure_hw_context_req *fw_buf_req[AMDXDNA_FW_BUF_NUM];
 	/*
 	 * Partition this ctx runs in: its own when
 	 * dev_info->partition_per_hwctx is set, otherwise a copy of the
@@ -278,7 +283,7 @@ void aie4_configure_hw_context_dpm(struct amdxdna_dev_hdl *ndev, u32 hw_context_
 				   const struct amdxdna_qos_info *qos);
 int aie4_configure_hw_context_cert_log(struct amdxdna_dev_hdl *ndev,
 				       u32 hw_context_id, u32 property,
-				       const struct aie4_msg_context_config_cert_logging *cl);
+				       struct aie4_msg_configure_hw_context_req *frame);
 int aie4_calibrate_clock(struct amdxdna_dev_hdl *ndev);
 void aie4_msg_init(struct amdxdna_dev_hdl *ndev);
 u32 aie4_msg_pasid(struct amdxdna_client *client);
@@ -353,6 +358,16 @@ int aie4_start_fw_trace(struct amdxdna_dev_hdl *ndev,
  */
 #define AIE4_PART_PER_HWCTX(xdna) ((xdna)->dev_info->partition_per_hwctx)
 #define AIE4_HSA_LEVEL2_INDIRECT(xdna) ((xdna)->dev_info->hsa_level2_indirect)
+
+/*
+ * Column count the device exposes: the fixed count of parts that cap their
+ * columns, else what firmware reports. The SR-IOV PF never runs
+ * aie4_setup_aie(), so only a capped part has a count there.
+ */
+static inline u32 aie4_dev_cols(const struct amdxdna_dev_hdl *ndev)
+{
+	return ndev->aie.xdna->dev_info->max_cols ?: ndev->total_col;
+}
 
 /* aie4.c transport-independent query/policy helpers. */
 int aie4_partition_create(struct amdxdna_dev_hdl *ndev, u32 col_start,

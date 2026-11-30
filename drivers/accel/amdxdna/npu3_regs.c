@@ -32,6 +32,9 @@
 /* Columns the driver uses, whatever the firmware reports. */
 #define NPU3_MAX_COLS		3
 
+/* Two CERTs (uCs) per column on the PCI part. */
+#define NPU3_UC_PER_COL		2
+
 #define MPASP_C2PMSG_123_ALT_1  0x3810AEC
 #define MPASP_C2PMSG_156_ALT_1  0x3810B70
 #define MPASP_C2PMSG_157_ALT_1  0x3810B74
@@ -187,6 +190,7 @@ const struct amdxdna_dev_info dev_npu3_pf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_pf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -202,6 +206,7 @@ const struct amdxdna_dev_info dev_npu3_vf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_vf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -218,6 +223,7 @@ const struct amdxdna_dev_info dev_npu3_classic_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_classic_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -234,6 +240,7 @@ const struct amdxdna_dev_info dev_npu9_pf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_pf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -249,6 +256,7 @@ const struct amdxdna_dev_info dev_npu9_vf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_vf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -265,6 +273,7 @@ const struct amdxdna_dev_info dev_npu9_classic_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_classic_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -281,6 +290,7 @@ const struct amdxdna_dev_info dev_npu10_pf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_pf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -296,6 +306,7 @@ const struct amdxdna_dev_info dev_npu10_vf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_vf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -312,6 +323,7 @@ const struct amdxdna_dev_info dev_npu10_classic_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_classic_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -328,6 +340,7 @@ const struct amdxdna_dev_info dev_npu11_pf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_pf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -343,6 +356,7 @@ const struct amdxdna_dev_info dev_npu11_vf_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_vf_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -359,6 +373,7 @@ const struct amdxdna_dev_info dev_npu11_classic_info = {
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.max_cols		= NPU3_MAX_COLS,
 	.ops			= &aie4_classic_ops,
+	.uc_per_col		= NPU3_UC_PER_COL,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };

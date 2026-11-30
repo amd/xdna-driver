@@ -269,16 +269,6 @@ int aie4_init_dpm_freq_table(struct amdxdna_dev_hdl *ndev)
 	return 0;
 }
 
-/*
- * Column count the device exposes: the fixed count of parts that cap their
- * columns, else what firmware reports. The SR-IOV PF never runs
- * aie4_setup_aie(), so only a capped part has a count there.
- */
-static u32 aie4_dev_cols(struct amdxdna_dev_hdl *ndev)
-{
-	return ndev->aie.xdna->dev_info->max_cols ?: ndev->total_col;
-}
-
 int aie4_setup_aie(struct amdxdna_dev_hdl *ndev)
 {
 	u32 max_cols = ndev->aie.xdna->dev_info->max_cols;

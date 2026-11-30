@@ -175,6 +175,14 @@ struct amdxdna_dev_info {
 	 */
 	u32				max_cols;
 
+	/*
+	 * uCs (CERTs) per AIE column. A debug buffer may carry a slice for as
+	 * many uCs as the device has columns times this, so the limit follows
+	 * the part's column count and needs no per-SKU number. Set in each
+	 * aie4 part's regs file.
+	 */
+	u32				uc_per_col;
+
 	/* Use two-level HSA indirect packets for distributed commands. */
 	bool				hsa_level2_indirect;
 
