@@ -11,6 +11,9 @@
 #include "amdxdna_drv.h"
 #include "amdxdna_ve2_drv.h"
 
+/* One CERT (uC) per column on VE2. */
+#define VE2_UC_PER_COL		1
+
 /*
  * VE2 (Versal AIE2). The part has no mailbox IP, so this is not the npu12
  * shared-memory and IPI transport. dev_ve2_info still uses the shared aie4
@@ -46,6 +49,7 @@ const struct amdxdna_dev_info dev_ve2_info = {
 	.device_type		= AMDXDNA_DEV_TYPE_UMQ,
 	.ops			= &ve2_ops,
 	.partition_per_hwctx	= true,
+	.uc_per_col		= VE2_UC_PER_COL,
 	.hsa_level2_indirect	= true,
 	.fw_feature_tbl		= ve2_fw_feature_table,
 	.cert_feature_tbl	= ve2_cert_feature_table,

@@ -11,6 +11,9 @@
 #include "amdxdna_drv.h"
 #include "amdxdna_plat_drv.h"
 
+/* One CERT (uC) per column on the platform part. */
+#define NPU12_UC_PER_COL	1
+
 /*
  * aie2ps ("npu12") SoC variant: aie4 firmware over the platform (non-PCI)
  * transport. Functionally it speaks the aie4 message protocol like the PCI
@@ -65,6 +68,7 @@ const struct amdxdna_dev_info dev_npu12_info = {
 	.device_type	= AMDXDNA_DEV_TYPE_UMQ,
 	.ops		= &aie4_plat_ops,
 	.partition_per_hwctx = true,
+	.uc_per_col	= NPU12_UC_PER_COL,
 	.hsa_level2_indirect = true,
 	.fw_feature_tbl	= npu12_fw_feature_table,
 	.cert_feature_tbl = npu12_cert_feature_table,

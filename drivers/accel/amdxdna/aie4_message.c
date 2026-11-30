@@ -443,17 +443,39 @@ int aie4_force_preemption(struct amdxdna_dev_hdl *ndev, bool enable)
 	return ret;
 }
 
+/* The CONFIGURE_HW_CONTEXT frame size before info[] could grow past the PCI parts' six. */
+static_assert(sizeof(struct aie4_msg_configure_hw_context_req) == 84,
+	      "CONFIGURE_HW_CONTEXT minimum frame size changed");
+
+/*
+ * Configure the debug buffer of @property on a firmware context from @frame,
+ * or remove it when @frame is NULL. An empty config is what firmware takes as
+ * a removal.
+ *
+ * @frame is built when the buffer is attached and sent as it is, so this
+ * allocates nothing, which matters as it also runs when the firmware context
+ * is created again on resume or reset. Only its context id and property are
+ * set here, so the caller holds dev_lock, as every user of the frame does.
+ */
 int aie4_configure_hw_context_cert_log(struct amdxdna_dev_hdl *ndev,
 				       u32 hw_context_id, u32 property,
-				       const struct aie4_msg_context_config_cert_logging *cl)
+				       struct aie4_msg_configure_hw_context_req *frame)
 {
 	DECLARE_AIE_MSG(aie4_msg_configure_hw_context, AIE4_MSG_OP_CONFIGURE_HW_CONTEXT);
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
 	int ret;
 
-	req.hw_context_id = hw_context_id;
-	req.property = property;
-	req.cert_logging = *cl;
+	if (frame) {
+		msg.send_data = (u8 *)frame;
+		msg.send_size = aie4_cert_log_frame_size(FIELD_GET(AIE4_MSG_CERT_LOG_NUM,
+								   frame->cert_logging.num));
+	} else {
+		/* The zeroed request on the stack. */
+		frame = &req;
+	}
+
+	frame->hw_context_id = hw_context_id;
+	frame->property = property;
 
 	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
 	if (ret)

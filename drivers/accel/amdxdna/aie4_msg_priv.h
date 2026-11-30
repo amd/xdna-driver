@@ -294,17 +294,23 @@ enum aie4_msg_configure_hw_context_property {
 	AIE4_CONFIGURE_HW_CONTEXT_PROPERTY_HANDLE,
 };
 
-#define AIE4_MAX_NUM_CERTS	6
+/*
+ * cert_logging.info[] entries in the legacy CONFIGURE_HW_CONTEXT frame. A frame
+ * with fewer entries is still sent at this size, so the frame stays the size it
+ * always was.
+ */
+#define AIE4_CERT_LOG_LEGACY_NUM	6
 
 struct aie4_msg_context_config_cert_logging_info {
 	__u64 paddr;
 	__u32 size;
 } __packed;
 
+/* info[] holds one entry per uC, up to the device's columns times uc_per_col. */
 struct aie4_msg_context_config_cert_logging {
 #define AIE4_MSG_CERT_LOG_NUM	GENMASK(7, 0)
 	__u32 num;
-	struct aie4_msg_context_config_cert_logging_info info[AIE4_MAX_NUM_CERTS];
+	struct aie4_msg_context_config_cert_logging_info info[];
 } __packed;
 
 struct aie4_msg_context_config_dpm {
@@ -318,10 +324,27 @@ struct aie4_msg_configure_hw_context_req {
 	__u32 hw_context_id;
 	__u32 property;
 	union {
+		/* A frame with more than AIE4_CERT_LOG_LEGACY_NUM entries runs past this struct. */
 		struct aie4_msg_context_config_cert_logging cert_logging;
 		struct aie4_msg_context_config_dpm dpm;
+		/* Keeps the frame the size it always was. */
+		__u8 legacy_pad[sizeof(__u32) + AIE4_CERT_LOG_LEGACY_NUM *
+				sizeof(struct aie4_msg_context_config_cert_logging_info)];
 	};
 } __packed;
+
+/*
+ * Bytes of a CONFIGURE_HW_CONTEXT frame carrying @num cert log entries. Never
+ * less than the struct, which is the size the PCI parts have always sent.
+ */
+static inline size_t aie4_cert_log_frame_size(u32 num)
+{
+	size_t size = offsetof(struct aie4_msg_configure_hw_context_req, cert_logging.info) +
+		      (size_t)num * sizeof(struct aie4_msg_context_config_cert_logging_info);
+
+	return size > sizeof(struct aie4_msg_configure_hw_context_req) ?
+	       size : sizeof(struct aie4_msg_configure_hw_context_req);
+}
 
 struct aie4_msg_configure_hw_context_resp {
 	enum aie4_msg_status status;
