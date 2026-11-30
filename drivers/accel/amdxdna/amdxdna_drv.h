@@ -168,6 +168,12 @@ struct amdxdna_dev_info {
 	 */
 	bool				partition_per_hwctx;
 
+	/*
+	 * Most uCs one debug buffer may carry a slice for. Set by every aie4
+	 * part, to at most AIE4_MAX_NUM_CERTS.
+	 */
+	u32				max_fw_buf_ucs;
+
 	/* Use two-level HSA indirect packets for distributed commands. */
 	bool				hsa_level2_indirect;
 

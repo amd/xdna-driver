@@ -329,7 +329,14 @@ enum aie4_msg_configure_hw_context_property {
 	AIE4_CONFIGURE_HW_CONTEXT_PROPERTY_HANDLE,
 };
 
-#define AIE4_MAX_NUM_CERTS	6
+/*
+ * cert_logging.info[] entries the PCI parts use, and the least a
+ * CONFIGURE_HW_CONTEXT frame carries for any part, so their frame stays the
+ * size it always was.
+ */
+#define AIE4_CERT_LOG_LEGACY_NUM	6
+/* Capacity of cert_logging.info[]: one CERT per column on a 24-column part. */
+#define AIE4_MAX_NUM_CERTS		24
 
 struct aie4_msg_context_config_cert_logging_info {
 	__u64 paddr;
