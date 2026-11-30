@@ -84,7 +84,7 @@ static struct dma_fence *aie2_fence_create(struct amdxdna_hwctx *hwctx)
 	fence->dev = hwctx->client->xdna->ddev.dev;
 	spin_lock_init(&fence->lock);
 	dma_fence_init(&fence->base, &aie2_fence_ops, &fence->lock,
-		       dma_fence_context_alloc(1), 0);
+		       dma_fence_context_alloc(1), 0, 0);
 	return &fence->base;
 }
 
