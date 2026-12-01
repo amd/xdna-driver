@@ -1945,17 +1945,6 @@ static int aie4_pf_suspend(struct amdxdna_dev *xdna)
 	return 0;
 }
 
-static int aie4_pf_runtime_suspend(struct amdxdna_dev *xdna)
-{
-	int ret;
-
-	ret = aie4_vfs_alive(xdna);
-	if (ret)
-		return ret;
-
-	return aie4_pf_suspend(xdna);
-}
-
 static int aie4_vf_suspend(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
@@ -2422,6 +2411,13 @@ static int aie4_pf_init(struct amdxdna_dev *xdna)
 		goto mbox_fini;
 
 	aie4_xdna_init(xdna);
+	/*
+	 * VFs left enabled by an earlier unbind still depend on the PF
+	 * firmware, so keep the PF awake as aie4_sriov_configure() does.
+	 * aie4_sriov_stop() drops this reference.
+	 */
+	if (pci_num_vf(to_pci_dev(xdna->ddev.dev)))
+		pm_runtime_get_noresume(xdna->ddev.dev);
 	return 0;
 
 mbox_fini:
@@ -2531,6 +2527,12 @@ static void aie4_pf_fini(struct amdxdna_dev *xdna)
 		XDNA_ERR(xdna, "VFs in passthrough - VM disruption expected");
 	else if (ret)
 		XDNA_ERR(xdna, "Unconfig sriov failed: %d", ret);
+	/*
+	 * VFs assigned to a VM cannot be disabled and outlive this driver.
+	 * Drop their reference; the next probe takes it again.
+	 */
+	if (pci_num_vf(to_pci_dev(xdna->ddev.dev)))
+		amdxdna_pm_suspend_put(xdna);
 
 	aie4_pf_hw_stop(xdna->dev_handle);
 	amdxdna_async_events_free(&xdna->dev_handle->aie);
@@ -2996,7 +2998,7 @@ const struct amdxdna_dev_ops aie4_pf_ops = {
 	.resume			= aie4_pf_resume,
 	.suspend		= aie4_pf_suspend,
 	.runtime_resume		= aie4_pf_resume,
-	.runtime_suspend	= aie4_pf_runtime_suspend, /* additional check on VM passthrough */
+	.runtime_suspend	= aie4_pf_suspend,
 	.reset_prepare		= aie4_pf_reset_prepare,
 	.reset_done		= aie4_pf_reset_done,
 	.register_async_event	= aie4_async_event_register,
