@@ -66,6 +66,7 @@ const struct amdxdna_dev_info dev_npu12_info = {
 	.ops		= &aie4_plat_ops,
 	.partition_per_hwctx = true,
 	.hsa_level2_indirect = true,
+	.dpt_attached_in_suspend = true,
 	.fw_feature_tbl	= npu12_fw_feature_table,
 	.cert_feature_tbl = npu12_cert_feature_table,
 	.async_error		= &aie4_async_error_desc,

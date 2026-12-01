@@ -1062,12 +1062,18 @@ static int amdxdna_dpt_resume_chan(struct amdxdna_dev *xdna,
 	 * Resubmit the same buffer. The handle is already reachable through
 	 * xdna->fw_*, so the backend's init hook can reach it, and on aie2
 	 * store the MSI-X state in it.
+	 *
+	 * Skip it when suspend left the firmware running with the ring still
+	 * attached: attaching a live ring again makes such firmware restart
+	 * the log ring from zero and refuse the trace one.
 	 */
-	ret = amdxdna_dpt_msg_init(dpt);
-	if (ret) {
-		if (ret != -EOPNOTSUPP)
-			XDNA_DPT_ERR(dpt, "Failed to resume: %d", ret);
-		return ret;
+	if (fresh || !xdna->dev_info->dpt_attached_in_suspend) {
+		ret = amdxdna_dpt_msg_init(dpt);
+		if (ret) {
+			if (ret != -EOPNOTSUPP)
+				XDNA_DPT_ERR(dpt, "Failed to resume: %d", ret);
+			return ret;
+		}
 	}
 
 	if (amdxdna_dpt_notify_start(dpt))

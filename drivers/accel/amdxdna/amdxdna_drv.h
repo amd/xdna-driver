@@ -171,6 +171,14 @@ struct amdxdna_dev_info {
 	/* Use two-level HSA indirect packets for distributed commands. */
 	bool				hsa_level2_indirect;
 
+	/*
+	 * Set on parts whose suspend leaves the firmware running with its DPT
+	 * rings still attached (the aie4 platform part, npu12), so PM resume
+	 * must not attach them again. Parts that stop the firmware on suspend
+	 * leave it false and re-attach the rings on resume.
+	 */
+	bool				dpt_attached_in_suspend;
+
 	/* Asynchronous error protocol, shared by every part of an AIE generation. */
 	const struct aie_async_error_desc *async_error;
 
