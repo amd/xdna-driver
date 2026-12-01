@@ -550,7 +550,7 @@ amdxdna_gem_create_obj(struct drm_device *dev, size_t size)
 	abo->mem.dma_addr = AMDXDNA_INVALID_ADDR;
 	abo->mem.uva = AMDXDNA_INVALID_ADDR;
 	abo->mem.size = size;
-	abo->open_ref = 0;
+	abo->opened = false;
 	abo->internal = false;
 	INIT_LIST_HEAD(&abo->mem.umap_list);
 	xa_init_flags(&abo->heap_xa, XA_FLAGS_ALLOC);
@@ -945,37 +945,31 @@ static void amdxdna_gem_obj_free(struct drm_gem_object *gobj)
 
 int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp)
 {
+	struct amdxdna_client *client = filp->driver_priv;
 	struct amdxdna_dev *xdna = to_xdna_dev(gobj->dev);
 	struct amdxdna_gem_obj *abo = to_xdna_obj(gobj);
-	struct amdxdna_client *client;
 	int ret;
 
 	mutex_lock(&abo->lock);
-	if (abo->open_ref > 0 && filp->driver_priv != abo->client) {
+	/*
+	 * A BO is opened only once, by the client that owns it. Reopening it,
+	 * by this or another client, is rejected even after it was closed.
+	 */
+	if (abo->opened) {
 		mutex_unlock(&abo->lock);
 		return -EPERM;
 	}
 
-	abo->open_ref++;
-	if (abo->open_ref > 1) {
-		mutex_unlock(&abo->lock);
-		return 0;
-	}
-
-	/* Attached to the client when first opened by it. */
-	abo->client = filp->driver_priv;
-
 	/* No need to set up dma addr mapping in PASID mode. */
-	if (!amdxdna_pasid_on(abo->client)) {
+	if (!amdxdna_pasid_on(client)) {
 		ret = amdxdna_dma_map_bo(xdna, abo);
 		if (ret) {
-			abo->open_ref--;
-			abo->client = NULL;
 			mutex_unlock(&abo->lock);
 			return ret;
 		}
 	}
-	client = abo->client;
+	abo->opened = true;
+	abo->client = client;
 	mutex_unlock(&abo->lock);
 
 	amdxdna_gem_add_bo_usage(client, abo);
@@ -985,20 +979,15 @@ int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp)
 void amdxdna_gem_obj_close(struct drm_gem_object *gobj, struct drm_file *filp)
 {
 	struct amdxdna_gem_obj *abo = to_xdna_obj(gobj);
-	struct amdxdna_client *client = NULL;
+	struct amdxdna_client *client;
 
+	/* Detach from the client when its only handle is closed. */
 	mutex_lock(&abo->lock);
-	abo->open_ref--;
-
-	if (abo->open_ref == 0) {
-		/* Detach from the client when last closed by it. */
-		client = abo->client;
-		abo->client = NULL;
-	}
+	client = abo->client;
+	abo->client = NULL;
 	mutex_unlock(&abo->lock);
 
-	if (client)
-		amdxdna_gem_del_bo_usage(client, abo);
+	amdxdna_gem_del_bo_usage(client, abo);
 }
 
 static int amdxdna_gem_obj_vmap(struct drm_gem_object *obj, struct iosys_map *map)
@@ -1039,9 +1028,10 @@ static int amdxdna_gem_dev_obj_open(struct drm_gem_object *gobj, struct drm_file
 	struct amdxdna_gem_obj *abo = to_xdna_obj(gobj);
 
 	guard(mutex)(&abo->lock);
-	if (filp->driver_priv != abo->client)
+	/* Only the creating client may open a DEV BO, and only once. */
+	if (abo->opened || filp->driver_priv != abo->client)
 		return -EPERM;
-	abo->open_ref++;
+	abo->opened = true;
 
 	return 0;
 }
@@ -1049,10 +1039,7 @@ static int amdxdna_gem_dev_obj_open(struct drm_gem_object *gobj, struct drm_file
 static void amdxdna_gem_dev_obj_close(struct drm_gem_object *gobj, struct drm_file *filp)
 {
 	struct amdxdna_gem_obj *abo = to_xdna_obj(gobj);
-	struct amdxdna_client *client = NULL;
-
-	mutex_lock(&abo->lock);
-	abo->open_ref--;
+	struct amdxdna_client *client;
 
 	/*
 	 * Freeing the heap allocation here, when the handle is closed, is
@@ -1065,25 +1052,18 @@ static void amdxdna_gem_dev_obj_close(struct drm_gem_object *gobj, struct drm_fi
 	 * amdxdna_gem_obj struct alive until the job completes; it does not
 	 * prevent the device address from being reclaimed by the allocator.
 	 *
-	 * Cross-process handle creation for DEV BOs is rejected in
-	 * amdxdna_gem_dev_obj_open(), which prevents the following UAF:
-	 * if a second process shared the handle via GEM flink and the
-	 * original creator exited (freeing client), the importer would later
-	 * reach open_ref == 0 here and call amdxdna_gem_heap_free() with a
-	 * dangling abo->client pointer.  Because cross-process opens are
-	 * rejected, the process arriving here is always the owning client,
-	 * which is still alive.  abo->client is nulled out afterwards so that
-	 * any code path running on a lingering GEM reference (e.g. an
-	 * in-flight job) cannot silently dereference a stale pointer.
+	 * amdxdna_gem_dev_obj_open() allows a single open, by the creating
+	 * client, so the only handle is closed here by that client, which is
+	 * still alive.  abo->client is nulled out afterwards so that any code
+	 * path running on a lingering GEM reference (e.g. an in-flight job)
+	 * cannot silently dereference a stale pointer.
 	 */
-	if (abo->open_ref == 0) {
-		client = abo->client;
-		abo->client = NULL;
-	}
+	mutex_lock(&abo->lock);
+	client = abo->client;
+	abo->client = NULL;
 	mutex_unlock(&abo->lock);
 
-	if (client)
-		amdxdna_gem_heap_free(client, abo);
+	amdxdna_gem_heap_free(client, abo);
 }
 
 /*
@@ -1729,7 +1709,7 @@ int amdxdna_drm_sync_bo_ioctl(struct drm_device *dev,
 	 */
 	if (abo->assigned_hwctx != AMDXDNA_INVALID_CTX_HANDLE &&
 	    args->direction == SYNC_DIRECT_FROM_DEVICE) {
-		ret = amdxdna_hwctx_sync_debug_bo(abo->client, args->handle);
+		ret = amdxdna_hwctx_sync_debug_bo(filp->driver_priv, args->handle);
 		if (ret == -EOPNOTSUPP)
 			ret = 0;
 	}

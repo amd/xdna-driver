@@ -49,9 +49,10 @@ struct amdxdna_gem_obj {
 	struct amdxdna_client		*client;
 	u8				type;
 	bool				pinned;
-	struct mutex			lock; /* Protects: pinned, mem.kva, open_ref */
+	struct mutex			lock; /* Protects: pinned, mem.kva, opened */
 	struct amdxdna_mem		mem;
-	int				open_ref;
+	/* Set by the first successful open and never cleared: no reopen. */
+	bool				opened;
 	struct work_struct		hmm_unreg_work;
 
 	/* Below members are initialized when needed */
