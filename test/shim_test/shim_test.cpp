@@ -1711,13 +1711,13 @@ std::vector<test_case> test_list {
   // The virtio-gpu guest shim has no auto-suspend of its own and reports the
   // host's power state, so this needs the native driver.
   test_case{ "hw context survives auto-suspend (graceful destroy and restore)", {},
-    TEST_POSITIVE, {npu3}, {amdxdna}, TEST_ctx_restore_across_suspend, {}
+    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_ctx_restore_across_suspend, {}
   },
   test_case{ "multiple hw contexts survive auto-suspend (restore pool)", {},
-    TEST_POSITIVE, {npu3}, {amdxdna}, TEST_multi_ctx_restore_across_suspend, {}
+    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_multi_ctx_restore_across_suspend, {}
   },
   test_case{ "destroy a hw context while the device is auto-suspended", {},
-    TEST_POSITIVE, {npu3}, {amdxdna}, TEST_ctx_destroy_while_suspended, {}
+    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_ctx_destroy_while_suspended, {}
   },
   test_case{ "io test timeout run for context health report", {},
     TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {}, TEST_io_timeout, {}
@@ -1738,7 +1738,7 @@ std::vector<test_case> test_list {
     TEST_POSITIVE, {npu1, npu4, npu3, npu12}, {amdxdna}, TEST_query_telemetry, {}
   },
   test_case{ "query telemetry header-only buffer fails", {},
-    TEST_POSITIVE, {npu1, npu4, npu3}, {amdxdna}, TEST_query_telemetry_short_buf, {}
+    TEST_POSITIVE, {npu1, npu4, npu3, npu12}, {amdxdna}, TEST_query_telemetry_short_buf, {}
   },
   test_case{ "query npu load (idle and in-flight)", {},
     TEST_POSITIVE, {npu3}, {amdxdna}, TEST_query_npu_load, {}
@@ -1789,7 +1789,7 @@ std::vector<test_case> test_list {
     TEST_POSITIVE, {npu1, npu4, npu3, npu3vf, ve2, npu12}, {}, TEST_export_bo_then_close_device, {}
   },
   test_case{ "get AIE coredump and check registers", {},
-    TEST_POSITIVE, {npu4, npu3}, {amdxdna}, TEST_io_coredump, {}
+    TEST_POSITIVE, {npu4, npu3, npu12}, {amdxdna}, TEST_io_coredump, {}
   },
   test_case{ "AIE MEM read/write", {},
     TEST_POSITIVE, {npu4}, {amdxdna}, TEST_io_aie_mem, {}
@@ -1840,13 +1840,13 @@ std::vector<test_case> test_list {
     TEST_POSITIVE, {npu3, npu3vf}, {amdxdna}, TEST_npu_fw_time_monotonic, {}
   },
   test_case{ "NPU write to read-only user pointer BO is rejected", {},
-    TEST_NEGATIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_write_to_readonly_uptr_bo, {}
+    TEST_NEGATIVE, {npu1, npu4, npu3, npu3vf, npu12}, {amdxdna}, TEST_write_to_readonly_uptr_bo, {}
   },
   test_case{ "df_bw 1GB shim DMA loopback", {},
     TEST_POSITIVE, {npu4, npu3, npu3vf}, {}, TEST_df_bw, {}
   },
   test_case{ "ctx_switch_hysteresis_us: set/get round-trip", {},
-    TEST_POSITIVE, {npu3}, {}, TEST_ctx_hysteresis_set_get, {}
+    TEST_POSITIVE, {npu3, npu12}, {}, TEST_ctx_hysteresis_set_get, {}
   },
   test_case{ "dpm_config: DPM config read-back", {},
     TEST_POSITIVE, {npu3}, {amdxdna}, TEST_dpm_config_read, {}
@@ -1861,7 +1861,7 @@ std::vector<test_case> test_list {
   // },
   // Needs the native driver; not supported on the virtio-gpu guest.
   test_case{ "create user pointer bo from mapped bo", {},
-    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf, npu12}, {amdxdna}, TEST_create_uptr_bo_from_mapped_bo, {}
+    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_create_uptr_bo_from_mapped_bo, {}
   },
   test_case{ "debug bo sync after suspend", {},
     TEST_POSITIVE, {npu1, npu4}, {amdxdna}, TEST_debug_bo_after_suspend, { 0x1000 }
