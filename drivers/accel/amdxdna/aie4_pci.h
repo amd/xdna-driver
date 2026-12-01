@@ -30,12 +30,10 @@ struct amdxdna_dev_priv {
 int aie4_sriov_configure(struct amdxdna_dev *xdna, int num_vfs);
 int aie4_create_vfs(struct amdxdna_dev_hdl *ndev, int num_vfs);
 int aie4_sriov_stop(struct amdxdna_dev_hdl *ndev);
-int aie4_vfs_alive(struct amdxdna_dev *xdna);
 #else
 #define aie4_sriov_configure NULL
 static inline int aie4_sriov_stop(struct amdxdna_dev_hdl *ndev) { return 0; }
 static inline int aie4_create_vfs(struct amdxdna_dev_hdl *ndev, int num_vfs) { return 0; }
-static inline int aie4_vfs_alive(struct amdxdna_dev *xdna) { return 0; }
 #endif
 
 void aie4_max_clks_at_curr_dpm(struct amdxdna_dev_hdl *ndev, u32 *npuclk, u32 *hclk);

@@ -6,7 +6,6 @@
 #include "drm/amdxdna_accel.h"
 #include <drm/drm_print.h>
 #include <linux/pci.h>
-#include <linux/pm_runtime.h>
 
 #include "aie.h"
 #include "aie4_msg_priv.h"
@@ -14,6 +13,7 @@
 #include "amdxdna_mailbox.h"
 #include "amdxdna_mailbox_helper.h"
 #include "amdxdna_drv.h"
+#include "amdxdna_pm.h"
 
 static int aie4_destroy_vfs(struct amdxdna_dev_hdl *ndev)
 {
@@ -62,7 +62,10 @@ int aie4_sriov_stop(struct amdxdna_dev_hdl *ndev)
 	 * pci_disable_sriov() removes VF drivers first; call destroy_vfs after
 	 * so firmware VF contexts are not cleared before VF drivers finish cleanup.
 	 */
-	return aie4_destroy_vfs(ndev);
+	ret = aie4_destroy_vfs(ndev);
+	/* No VFs left, so the PF may runtime suspend again. */
+	amdxdna_pm_suspend_put(xdna);
+	return ret;
 }
 
 static int aie4_for_each_vfs(struct amdxdna_dev *xdna,
@@ -119,31 +122,6 @@ static int aie4_link_vf(struct amdxdna_dev *xdna, struct pci_dev *pdev_vf)
 	return 0;
 }
 
-static int aie4_check_vf_alive(struct amdxdna_dev *xdna, struct pci_dev *pdev_vf)
-{
-	struct device_driver *drv = READ_ONCE(pdev_vf->dev.driver);
-
-	if (drv && drv->owner != THIS_MODULE) {
-		XDNA_WARN(xdna, "VF:%s is in passthrough", pci_name(pdev_vf));
-		return -EBUSY;
-	}
-
-	if (!pm_runtime_suspended(&pdev_vf->dev)) {
-		XDNA_WARN(xdna, "VF:%s is busy", pci_name(pdev_vf));
-		return -EBUSY;
-	}
-	return 0;
-}
-
-int aie4_vfs_alive(struct amdxdna_dev *xdna)
-{
-	if (pci_vfs_assigned(to_pci_dev(xdna->ddev.dev))) {
-		XDNA_WARN(xdna, "VF devices are being used in VMs, cannot suspend");
-		return -EBUSY;
-	}
-	return aie4_for_each_vfs(xdna, aie4_check_vf_alive);
-}
-
 static void aie4_link_vfs(struct amdxdna_dev *xdna)
 {
 	aie4_for_each_vfs(xdna, aie4_link_vf);
@@ -175,8 +153,23 @@ static int aie4_sriov_start(struct amdxdna_dev_hdl *ndev, int num_vfs)
 int aie4_sriov_configure(struct amdxdna_dev *xdna, int num_vfs)
 {
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
+	int ret;
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
-	return (num_vfs) ? aie4_sriov_start(ndev, num_vfs) : aie4_sriov_stop(ndev);
+	if (!num_vfs)
+		return aie4_sriov_stop(ndev);
+
+	/*
+	 * The PF cannot tell whether a VF is busy, so it stays awake while any
+	 * VF exists. aie4_sriov_stop() drops this reference.
+	 */
+	ret = amdxdna_pm_resume_get_locked(xdna);
+	if (ret)
+		return ret;
+
+	ret = aie4_sriov_start(ndev, num_vfs);
+	if (ret < 0)
+		amdxdna_pm_suspend_put(xdna);
+	return ret;
 }
