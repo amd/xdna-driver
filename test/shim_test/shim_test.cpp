@@ -1726,7 +1726,8 @@ std::vector<test_case> test_list {
   test_case{ "io test timeout run for context health report", {},
     TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {}, TEST_io_timeout, {}
   },
-  test_case{ "app health query multi-context with and without ctx-id filter", {},
+  // Upstream feature. drv_ver 9999.0 makes it an expected failure under -k.
+  test_case{ "app health query multi-context with and without ctx-id filter", { 9999, 0 },
     TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_app_health_query_multi_ctx, {}
   },
   test_case{ "query hw_contexts (get_info)", {},
@@ -1792,13 +1793,15 @@ std::vector<test_case> test_list {
   test_case{ "export BO then close device", {},
     TEST_POSITIVE, {npu1, npu4, npu3, npu3vf, ve2, npu12}, {}, TEST_export_bo_then_close_device, {}
   },
-  test_case{ "get AIE coredump and check registers", {},
+  // Coredump and AIE MEM/REG access are debug features not in upstream driver.
+  // drv_ver 9999.0 makes these expected failures under -k.
+  test_case{ "get AIE coredump and check registers", { 9999, 0 },
     TEST_POSITIVE, {npu4, npu3, npu12}, {amdxdna}, TEST_io_coredump, {}
   },
-  test_case{ "AIE MEM read/write", {},
+  test_case{ "AIE MEM read/write", { 9999, 0 },
     TEST_POSITIVE, {npu4}, {amdxdna}, TEST_io_aie_mem, {}
   },
-  test_case{ "AIE REG read/write", {},
+  test_case{ "AIE REG read/write", { 9999, 0 },
     TEST_POSITIVE, {npu4}, {amdxdna}, TEST_io_aie_reg, {}
   },
   test_case{ "failed chained command", {},
@@ -1813,7 +1816,8 @@ std::vector<test_case> test_list {
   test_case{ "DPM noop (no QoS)", {},
     TEST_POSITIVE, {npu4}, {amdxdna}, TEST_dpm_noop_no_qos, {}
   },
-  test_case{ "DPM refcount scaling", {},
+  // Upstream missing feature. drv_ver 9999.0 makes it an expected failure under -k.
+  test_case{ "DPM refcount scaling", { 9999, 0 },
     TEST_POSITIVE, {npu4}, {amdxdna}, TEST_dpm_refcount_scaling, {}
   },
   test_case{ "DPM power modes", {},
@@ -1870,8 +1874,12 @@ std::vector<test_case> test_list {
   test_case{ "debug bo sync after suspend", {},
     TEST_POSITIVE, {npu1, npu4, npu3}, {amdxdna}, TEST_debug_bo_after_suspend, { 0x1000 }
   },
-  // Needs the native driver; not supported on the virtio-gpu guest.
-  test_case{ "io test destroy hw context while a submit is blocked on it", {},
+  // Upstream missing feature. drv_ver 9999.0 makes it an expected failure under -k.
+  test_case{ "debug bo sync after suspend", { 9999, 0 },
+    TEST_POSITIVE, {npu1, npu4}, {amdxdna}, TEST_debug_bo_after_suspend, { 0x1000 }
+  },
+  // Upstream missing feature. drv_ver 9999.0 makes it an expected failure under -k.
+  test_case{ "io test destroy hw context while a submit is blocked on it", { 9999, 0 },
     TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {amdxdna}, TEST_io_destroy_ctx_with_blocked_submit, {}
   },
   // The device suspends with the debug BO attached; the driver configures it
