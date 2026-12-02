@@ -1,0 +1,2 @@
+Jenkins trigger check for amd/xdna-driver PR (test directory change).
+Safe to delete after the check.
