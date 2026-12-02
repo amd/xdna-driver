@@ -1706,8 +1706,9 @@ std::vector<test_case> test_list {
   test_case{ "multi-command preempt full ELF io test real kernel good run", {},
     TEST_POSITIVE, {npu4, npu3}, {amdxdna}, TEST_preempt_full_elf_io, { IO_TEST_FORCE_PREEMPTION, 8 }
   },
+  // A VF does not runtime suspend, so it is left out of the auto-suspend cases.
   test_case{ "Real kernel delay run for auto-suspend/resume", {},
-    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf, ve2, npu12}, {}, TEST_io_suspend_resume, {}
+    TEST_POSITIVE, {npu1, npu4, npu3, ve2, npu12}, {}, TEST_io_suspend_resume, {}
   },
   // The virtio-gpu guest shim has no auto-suspend of its own and reports the
   // host's power state, so this needs the native driver.
@@ -1758,7 +1759,7 @@ std::vector<test_case> test_list {
     TEST_POSITIVE, {npu4, npu3, npu3vf}, {}, TEST_io_gemm, {}
   },
   test_case{ "gemm and debug BO after idle", {},
-    TEST_POSITIVE, {npu3, npu3vf}, {}, TEST_io_gemm_after_idle, { 6000 }
+    TEST_POSITIVE, {npu3}, {}, TEST_io_gemm_after_idle, { 6000 }
   },
   test_case{ "create and free internal bo", {},
     TEST_POSITIVE, {npu1, npu4, npu3, npu3vf, npu12}, {amdxdna}, TEST_create_free_internal_bo, {}
