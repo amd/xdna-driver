@@ -1936,10 +1936,12 @@ int aie4_hwctx_reconnect_all(struct amdxdna_dev_hdl *ndev)
 static int aie4_pf_suspend(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
+	struct pci_dev *pdev = to_pci_dev(xdna->ddev.dev);
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 	/* PF suspend will cleanup fw status */
 	aie4_pf_hw_stop(ndev);
+	pci_disable_device(pdev);
 
 	XDNA_DBG(xdna, "pf suspend done");
 	return 0;
@@ -1948,6 +1950,7 @@ static int aie4_pf_suspend(struct amdxdna_dev *xdna)
 static int aie4_vf_suspend(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
+	struct pci_dev *pdev = to_pci_dev(xdna->ddev.dev);
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 	aie4_hwctx_suspend_all(ndev, false);
@@ -1955,6 +1958,7 @@ static int aie4_vf_suspend(struct amdxdna_dev *xdna)
 	aie4_mailbox_fini(ndev);
 	/* Drain the pool after the mailbox is torn down, as hw stop does. */
 	amdxdna_async_events_fini(&ndev->aie);
+	pci_disable_device(pdev);
 
 	XDNA_DBG(xdna, "vf suspend done");
 	return 0;
@@ -1963,10 +1967,12 @@ static int aie4_vf_suspend(struct amdxdna_dev *xdna)
 static int aie4_classic_suspend(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
+	struct pci_dev *pdev = to_pci_dev(xdna->ddev.dev);
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 	aie4_hwctx_suspend_all(ndev, false);
 	aie4_classic_hw_stop(ndev);
+	pci_disable_device(pdev);
 
 	XDNA_DBG(xdna, "classic suspend done");
 	return 0;
