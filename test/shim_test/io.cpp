@@ -4,6 +4,7 @@
 #include "io.h"
 #include "dev_filter.h"
 #include "io_config.h"
+#include "pm.h"
 #include "core/common/aiebu/src/cpp/include/aiebu/aiebu_assembler.h"
 #include "xrt/detail/xrt_error_code.h"
 #include "core/common/query_requests.h"
@@ -1409,6 +1410,37 @@ teardown(hw_ctx& hwctx)
 {
   if (m_is_aie4 && m_dbo)
     m_dbo->unconfig(hwctx.get());
+}
+
+void
+elf_io_gemm_test_bo_set::
+run_across_suspend()
+{
+  hw_ctx hwctx{m_dev, m_tag.empty() ? nullptr : m_tag.c_str(), m_flow};
+
+  // Configures the debug BO once; it is not configured again below.
+  init_cmd(hwctx, false);
+  sync_before_run();
+
+  try {
+    std::cout << "Run gemm before suspend" << std::endl;
+    run_on_ctx(hwctx);
+
+    // Clear the debug BO, so only the run after resume can fill it.
+    auto size = m_dbo->get_properties().size;
+    std::memset(m_dbo->map(buffer_handle::map_type::write), 0xff, size);
+    m_dbo->sync(buffer_handle::direction::host2device, size, 0);
+
+    std::cout << "Wait for auto-suspend" << std::endl;
+    require_runtime_suspend(m_dev);
+
+    std::cout << "Run gemm after resume" << std::endl;
+    run_on_ctx(hwctx);
+  } catch (...) {
+    teardown(hwctx);
+    throw;
+  }
+  teardown(hwctx);
 }
 
 void

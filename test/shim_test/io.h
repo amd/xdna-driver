@@ -251,6 +251,11 @@ public:
   void
   teardown(hw_ctx& hwctx) override;
 
+  // Run GEMM, wait for auto-suspend, and run it again on the same context
+  // without configuring the debug BO again.
+  void
+  run_across_suspend();
+
 private:
   static constexpr size_t m_npu3_num_cores = 12;
   static constexpr size_t m_gemm_uc_debug_size = m_npu3_num_cores * 2 * sizeof(uint32_t);
