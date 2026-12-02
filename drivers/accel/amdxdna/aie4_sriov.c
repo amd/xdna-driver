@@ -40,34 +40,6 @@ int aie4_create_vfs(struct amdxdna_dev_hdl *ndev, int num_vfs)
 	return ret;
 }
 
-int aie4_sriov_stop(struct amdxdna_dev_hdl *ndev)
-{
-	struct amdxdna_dev *xdna = ndev->aie.xdna;
-	struct pci_dev *pdev = to_pci_dev(xdna->ddev.dev);
-	int ret;
-
-	if (!pci_num_vf(pdev))
-		return 0;
-
-	ret = pci_vfs_assigned(pdev);
-	if (ret) {
-		XDNA_ERR(xdna, "VFs are still assigned to VMs");
-		return -EPERM;
-	}
-
-	pci_disable_sriov(pdev);
-	ndev->num_vfs = 0;
-
-	/*
-	 * pci_disable_sriov() removes VF drivers first; call destroy_vfs after
-	 * so firmware VF contexts are not cleared before VF drivers finish cleanup.
-	 */
-	ret = aie4_destroy_vfs(ndev);
-	/* No VFs left, so the PF may runtime suspend again. */
-	amdxdna_pm_suspend_put(xdna);
-	return ret;
-}
-
 static int aie4_for_each_vfs(struct amdxdna_dev *xdna,
 			     int (*cb)(struct amdxdna_dev *, struct pci_dev *))
 {
@@ -93,12 +65,7 @@ static int aie4_for_each_vfs(struct amdxdna_dev *xdna,
 
 		ret = cb(xdna, pdev_vf);
 		if (ret) {
-			/*
-			 * On early return the next iteration never runs, so
-			 * release the current device's ref manually.
-			 * On normal loop exit pci_get_device() returning NULL
-			 * already releases the last device's ref internally.
-			 */
+			/* Release reference on early return. */
 			pci_dev_put(pdev_vf);
 			return ret;
 		}
@@ -110,21 +77,44 @@ static int aie4_for_each_vfs(struct amdxdna_dev *xdna,
 static int aie4_link_vf(struct amdxdna_dev *xdna, struct pci_dev *pdev_vf)
 {
 	struct pci_dev *pdev_pf = to_pci_dev(xdna->ddev.dev);
-	struct device_link *link;
 
-	link = device_link_add(&pdev_vf->dev,   /* consumer = VF */
-			       &pdev_pf->dev,   /* supplier = PF */
-			       DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
-	if (!link)
-		XDNA_WARN(xdna, "Failed to link VF %s", pci_name(pdev_vf));
-	else
-		XDNA_DBG(xdna, "Linked VF %s", pci_name(pdev_vf));
+	/* Stateless so the link survives VF driver rebind. */
+	if (!device_link_add(&pdev_vf->dev, &pdev_pf->dev, DL_FLAG_STATELESS)) {
+		XDNA_ERR(xdna, "Failed to link VF %s", pci_name(pdev_vf));
+		return -EINVAL;
+	}
+
 	return 0;
 }
 
-static void aie4_link_vfs(struct amdxdna_dev *xdna)
+static int aie4_unlink_vf(struct amdxdna_dev *xdna, struct pci_dev *pdev_vf)
 {
-	aie4_for_each_vfs(xdna, aie4_link_vf);
+	device_link_remove(&pdev_vf->dev, xdna->ddev.dev);
+	return 0;
+}
+
+int aie4_sriov_stop(struct amdxdna_dev_hdl *ndev)
+{
+	struct amdxdna_dev *xdna = ndev->aie.xdna;
+	struct pci_dev *pdev = to_pci_dev(xdna->ddev.dev);
+	int ret;
+
+	if (!pci_num_vf(pdev))
+		return 0;
+
+	ret = pci_vfs_assigned(pdev);
+	if (ret) {
+		XDNA_ERR(xdna, "VFs are still assigned to VMs");
+		return -EPERM;
+	}
+
+	aie4_for_each_vfs(xdna, aie4_unlink_vf);
+	pci_disable_sriov(pdev);
+	ndev->num_vfs = 0;
+	ret = aie4_destroy_vfs(ndev);
+	/* No VFs left, so the PF may runtime suspend again. */
+	amdxdna_pm_suspend_put(xdna);
+	return ret;
 }
 
 static int aie4_sriov_start(struct amdxdna_dev_hdl *ndev, int num_vfs)
@@ -144,7 +134,13 @@ static int aie4_sriov_start(struct amdxdna_dev_hdl *ndev, int num_vfs)
 		return ret;
 	}
 
-	aie4_link_vfs(xdna);
+	ret = aie4_for_each_vfs(xdna, aie4_link_vf);
+	if (ret) {
+		aie4_for_each_vfs(xdna, aie4_unlink_vf);
+		pci_disable_sriov(pdev);
+		aie4_destroy_vfs(ndev);
+		return ret;
+	}
 
 	ndev->num_vfs = num_vfs;
 	return num_vfs;
