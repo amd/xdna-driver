@@ -15,6 +15,27 @@
 #include <string>
 #include <thread>
 
+/* First line of a sysfs attribute, or "" if it cannot be read. */
+static inline std::string
+read_sysfs_attr(const std::string& path)
+{
+  std::ifstream ifs(path);
+  std::string val;
+
+  std::getline(ifs, val);
+  return val;
+}
+
+/* Fail unless the device at @sysfs is runtime active. */
+static inline void
+require_runtime_active(const std::string& sysfs, const std::string& what)
+{
+  const std::string status = read_sysfs_attr(sysfs + "/power/runtime_status");
+
+  if (status != "active")
+    throw std::runtime_error(what + " runtime_status=\"" + status + "\", expected \"active\"");
+}
+
 /*
  * Wait out the auto-suspend and fail unless the device actually got there.
  * Every suspend/restore test needs the device genuinely suspended, otherwise it

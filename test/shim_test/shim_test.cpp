@@ -88,6 +88,8 @@ void TEST_noop_io_with_dup_bo(device::id_type, std::shared_ptr<device>&, arg_typ
 void TEST_io_with_ubuf_bo(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_write_to_readonly_uptr_bo(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_io_suspend_resume(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_vf_no_runtime_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_pf_awake_with_vfs(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_ctx_restore_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_multi_ctx_restore_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_ctx_destroy_while_suspended(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1876,6 +1878,13 @@ std::vector<test_case> test_list {
   // again on resume, so the second GEMM reports through the same BO.
   test_case{ "gemm and debug BO across suspend", {},
     TEST_POSITIVE, {npu3}, {amdxdna}, TEST_io_gemm_debug_bo_across_suspend, {}
+  },
+  // Needs the native driver; a virtio-gpu guest has no physfn.
+  test_case{ "VF stays runtime active across idle", {},
+    TEST_POSITIVE, {npu3vf}, {amdxdna}, TEST_vf_no_runtime_suspend, {}
+  },
+  test_case{ "PF stays runtime active while VFs exist", {},
+    TEST_POSITIVE, {npu3vf}, {amdxdna}, TEST_pf_awake_with_vfs, {}
   },
 };
 

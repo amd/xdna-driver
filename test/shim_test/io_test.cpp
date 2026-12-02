@@ -885,6 +885,51 @@ TEST_write_to_readonly_uptr_bo(device::id_type id, std::shared_ptr<device>& sdev
   ofm_bo.tbo = std::move(saved_tbo);
 }
 
+/* Longer than the driver's 5 s runtime autosuspend delay. */
+static constexpr int pm_idle_seconds = 8;
+
+/*
+ * An AIE4 VF does not runtime suspend: firmware powers the AIE down by itself
+ * once no context has work. Stay idle past the autosuspend delay, check that
+ * the VF is still active, and submit again on the same BO set.
+ */
+void
+TEST_vf_no_runtime_suspend(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  auto dev = sdev.get();
+  const std::string sysfs = get_device_sysfs(dev);
+  auto boset = create_bo_set_for_device(dev);
+
+  boset->run();
+  std::cout << "Idle " << pm_idle_seconds << " seconds" << std::endl;
+  sleep(pm_idle_seconds);
+  require_runtime_active(sysfs, "VF");
+  boset->run();
+}
+
+/*
+ * The PF stays awake while any VF exists: every VF depends on the PF firmware,
+ * and the PF cannot tell whether a VF is busy. Check this VF's PF after the VF
+ * has been idle past the autosuspend delay.
+ */
+void
+TEST_pf_awake_with_vfs(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  auto dev = sdev.get();
+  const std::string sysfs = get_device_sysfs(dev);
+
+  /* A VF passed through to a VM has no PF in the guest. */
+  if (access((sysfs + "/physfn").c_str(), F_OK))
+    throw test_skip("PF is not visible: the VF is passed through to a VM");
+
+  auto boset = create_bo_set_for_device(dev);
+
+  boset->run();
+  std::cout << "Idle " << pm_idle_seconds << " seconds" << std::endl;
+  sleep(pm_idle_seconds);
+  require_runtime_active(sysfs + "/physfn", "PF");
+}
+
 void
 TEST_io_suspend_resume(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
 {
