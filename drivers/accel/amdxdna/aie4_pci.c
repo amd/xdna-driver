@@ -1960,18 +1960,6 @@ static int aie4_vf_suspend(struct amdxdna_dev *xdna)
 	return 0;
 }
 
-static int aie4_vf_runtime_suspend(struct amdxdna_dev *xdna)
-{
-	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
-
-	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
-	aie4_hwctx_suspend_all(ndev, false);
-	aie4_vf_hw_stop(ndev);
-
-	XDNA_DBG(xdna, "vf runtime suspend done");
-	return 0;
-}
-
 static int aie4_classic_suspend(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
@@ -2359,12 +2347,10 @@ static void aie4_xdna_init(struct amdxdna_dev *xdna)
 {
 	aie4_msg_init(xdna->dev_handle);
 	amdxdna_dpt_init(&xdna->dev_handle->aie);
-	amdxdna_pm_init(xdna);
 }
 
 static void aie4_xdna_fini(struct amdxdna_dev *xdna)
 {
-	amdxdna_pm_fini(xdna);
 	amdxdna_dpt_fini(&xdna->dev_handle->aie);
 }
 
@@ -2411,6 +2397,7 @@ static int aie4_pf_init(struct amdxdna_dev *xdna)
 		goto mbox_fini;
 
 	aie4_xdna_init(xdna);
+	amdxdna_pm_init(xdna);
 	/*
 	 * VFs left enabled by an earlier unbind still depend on the PF
 	 * firmware, so keep the PF awake as aie4_sriov_configure() does.
@@ -2457,6 +2444,11 @@ static int aie4_vf_init(struct amdxdna_dev *xdna)
 	if (ret)
 		goto free_async_events;
 
+	/*
+	 * A VF does not runtime suspend. Firmware powers the AIE down by itself
+	 * once no context on any VF has work, and only the PF can suspend the
+	 * firmware, so a VF keeps its contexts across idle periods.
+	 */
 	aie4_xdna_init(xdna);
 	return 0;
 
@@ -2501,6 +2493,7 @@ static int aie4_classic_init(struct amdxdna_dev *xdna)
 		goto mbox_fini;
 
 	aie4_xdna_init(xdna);
+	amdxdna_pm_init(xdna);
 	return 0;
 
 mbox_fini:
@@ -2520,6 +2513,7 @@ static void aie4_pf_fini(struct amdxdna_dev *xdna)
 {
 	int ret;
 
+	amdxdna_pm_fini(xdna);
 	aie4_xdna_fini(xdna);
 
 	ret = aie4_sriov_stop(xdna->dev_handle);
@@ -2549,6 +2543,7 @@ static void aie4_vf_fini(struct amdxdna_dev *xdna)
 
 static void aie4_classic_fini(struct amdxdna_dev *xdna)
 {
+	amdxdna_pm_fini(xdna);
 	aie4_xdna_fini(xdna);
 	aie4_classic_hw_stop(xdna->dev_handle);
 	aie4_free_ctx_restore_pool(xdna->dev_handle);
@@ -3021,8 +3016,6 @@ const struct amdxdna_dev_ops aie4_vf_ops = {
 	.get_array		= aie4_get_array,
 	.resume			= aie4_vf_resume,
 	.suspend		= aie4_vf_suspend,
-	.runtime_resume		= aie4_vf_resume,
-	.runtime_suspend	= aie4_vf_runtime_suspend, /* each VF needs to clean up itself */
 	.reset_prepare		= aie4_vf_reset_prepare,
 	.reset_done		= aie4_vf_reset_done,
 	.register_async_event	= aie4_async_event_register,
