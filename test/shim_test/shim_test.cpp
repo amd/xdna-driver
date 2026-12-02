@@ -71,6 +71,7 @@ void TEST_io_timeout(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_io_destroy_ctx_with_blocked_submit(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_io_gemm(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_io_gemm_after_idle(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_gemm_debug_bo_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_async_error_io(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_async_error_aie4_io(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_tdr_timeout_and_abort(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
@@ -1864,11 +1865,16 @@ std::vector<test_case> test_list {
     TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_create_uptr_bo_from_mapped_bo, {}
   },
   test_case{ "debug bo sync after suspend", {},
-    TEST_POSITIVE, {npu1, npu4}, {amdxdna}, TEST_debug_bo_after_suspend, { 0x1000 }
+    TEST_POSITIVE, {npu1, npu4, npu3}, {amdxdna}, TEST_debug_bo_after_suspend, { 0x1000 }
   },
   // Needs the native driver; not supported on the virtio-gpu guest.
   test_case{ "io test destroy hw context while a submit is blocked on it", {},
     TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {amdxdna}, TEST_io_destroy_ctx_with_blocked_submit, {}
+  },
+  // The device suspends with the debug BO attached; the driver configures it
+  // again on resume, so the second GEMM reports through the same BO.
+  test_case{ "gemm and debug BO across suspend", {},
+    TEST_POSITIVE, {npu3}, {amdxdna}, TEST_io_gemm_debug_bo_across_suspend, {}
   },
 };
 
