@@ -33,6 +33,13 @@ struct amdxdna_dev_priv;
 /* Default CERT opcode deadlock interval in milliseconds. 0 disables it. */
 #define AIE4_CERT_TIMEOUT_MS	50
 
+/*
+ * Longest time suspend waits for the jobs of all kernel-submission contexts to
+ * complete. A queue holds up to CTX_MAX_CMDS commands, so this is far longer
+ * than AIE2's 2 s. Jobs still running after it are aborted.
+ */
+#define AIE4_SUSPEND_DRAIN_TIMEOUT_MS	60000
+
 struct cert_comp {
 	struct amdxdna_dev_hdl          *ndev;
 	u32                             msix_idx;
@@ -51,14 +58,6 @@ enum {
 	AIE4_JOB_STATE_SUBMITTING,
 	AIE4_JOB_STATE_SUBMITTED,
 	AIE4_JOB_STATE_DONE,
-};
-
-/* What the last destroy left behind, for the caller that asked for it. */
-enum aie4_ctx_restore_state {
-	/* Parked jobs stay queued and are re-driven on resume */
-	AIE4_CTX_RESTORE_NONE = 0,
-	/* Graceful destroy preserved nothing; the parked jobs are aborted. */
-	AIE4_CTX_RESTORE_LOST,
 };
 
 struct amdxdna_hwctx_priv {
@@ -82,10 +81,6 @@ struct amdxdna_hwctx_priv {
 	 * reserves as an invalid partition id.
 	 */
 	u32                             partition_id;
-	/* restore_id from a graceful destroy; consumed on the next create (0 = none) */
-	u16                             restore_id;
-	/* Outcome of that destroy, read by the suspend once it returns. */
-	enum aie4_ctx_restore_state     restore_state;
 	/* Snapshot of kernel_mode_submission for this ctx's lifetime. */
 	bool                            kernel_submit;
 
@@ -166,8 +161,6 @@ struct amdxdna_dev_hdl {
 	struct mutex                    cert_comp_lock; /* protects cert_comp operations*/
 
 	struct amdxdna_msg_buf_hdl	*work_buf_hdl;
-	/* Ctx restore pool held from graceful suspend to resume, NULL if none. */
-	struct amdxdna_msg_buf_hdl	*restore_pool_hdl;
 
 	u8				pw_mode;
 
@@ -197,7 +190,6 @@ struct aie4_msg_create_hw_context_resp;
 /* aie4_ctx.c */
 enum aie4_hwctx_flags {
 	AIE4_HWCTX_NORMAL = 0,
-	AIE4_HWCTX_GRACEFUL,
 	AIE4_HWCTX_DISCONNECT, /* sets has_reset, do not destroy context */
 	AIE4_HWCTX_ERROR, /* sets has_reset, destroy context */
 };
@@ -211,8 +203,7 @@ int aie4_cmd_wait(struct amdxdna_hwctx *hwctx, u64 seq, u32 timeout);
 int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, u64 *seq);
 int aie4_hwctx_create(struct amdxdna_hwctx *hwctx);
 void aie4_hwctx_destroy(struct amdxdna_hwctx *hwctx, enum aie4_hwctx_flags);
-void aie4_hwctx_resume_jobs(struct amdxdna_hwctx *hwctx);
-void aie4_hwctx_abort_jobs(struct amdxdna_hwctx *hwctx);
+bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline);
 void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx);
 void aie4_fill_health_data(struct amdxdna_gem_obj *cmd_abo, struct amdxdna_hwctx *hwctx);
 
@@ -262,9 +253,6 @@ int aie4_query_cert_firmware_version(struct amdxdna_dev_hdl *ndev,
 				     struct amdxdna_drm_query_firmware_version *cert_version);
 int aie4_suspend_fw(struct amdxdna_dev_hdl *ndev);
 int aie4_attach_work_buffer(struct amdxdna_dev_hdl *ndev, dma_addr_t addr, u32 size);
-int aie4_msg_get_ctx_restore_pool_size(struct amdxdna_dev_hdl *ndev, u32 *buff_size);
-int aie4_msg_get_ctx_restore_pool(struct amdxdna_dev_hdl *ndev, dma_addr_t addr, u32 size);
-int aie4_msg_set_ctx_restore_pool(struct amdxdna_dev_hdl *ndev, dma_addr_t addr, u32 size);
 void aie4_msg_set_power_hint(struct amdxdna_dev_hdl *ndev, u8 power_hint);
 int aie4_msg_set_power_mode(struct amdxdna_dev_hdl *ndev, u8 power_mode);
 int aie4_force_preemption(struct amdxdna_dev_hdl *ndev, bool enable);

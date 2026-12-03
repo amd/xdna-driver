@@ -38,8 +38,6 @@
 #define CERTFW_MAX_SIZE         (SZ_32K + SZ_256)
 #define PSP_NOTIFY_INTR		0xD007BE11
 #define AIE4_TOTAL_COLUMN	3
-/* Largest buffer amdxdna_alloc_msg_buff() can hand back. */
-#define AIE4_MAX_CTX_RESTORE_POOL_SIZE	(PAGE_SIZE << MAX_PAGE_ORDER)
 
 /* Not upstreamed: echo a bypass magic to FW right after work-buffer attach for npu3a. */
 #ifdef AMDXDNA_NPU3A
@@ -404,114 +402,6 @@ static int aie4_fw_load(struct amdxdna_dev_hdl *ndev)
 	}
 
 	return ret;
-}
-
-static void aie4_free_ctx_restore_pool(struct amdxdna_dev_hdl *ndev)
-{
-	if (!ndev->restore_pool_hdl)
-		return;
-
-	amdxdna_free_msg_buff(ndev->restore_pool_hdl);
-	ndev->restore_pool_hdl = NULL;
-}
-
-/*
- * Drop the ids handed out by the graceful destroys. Firmware cannot honour an
- * id with no pool behind it, so let the next create build a context from
- * scratch. The parked jobs stay put and are re-driven against it.
- */
-static void aie4_clear_ctx_restore_ids(struct amdxdna_dev_hdl *ndev)
-{
-	struct amdxdna_dev *xdna = ndev->aie.xdna;
-	struct amdxdna_client *client;
-	struct amdxdna_hwctx *hwctx;
-	unsigned long hwctx_id;
-	int idx;
-
-	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
-
-	amdxdna_for_each_client(xdna, client) {
-		idx = srcu_read_lock(&client->hwctx_srcu);
-		amdxdna_for_each_hwctx(client, hwctx_id, hwctx)
-			hwctx->priv->restore_id = 0;
-		srcu_read_unlock(&client->hwctx_srcu, idx);
-	}
-}
-
-/*
- * Firmware drops its context restore pool on suspend. Copy it out while
- * firmware is still up and every context is already gracefully destroyed,
- * otherwise the pool is incomplete. Returns 0 only if a pool was saved.
- */
-static int aie4_save_ctx_restore_pool(struct amdxdna_dev_hdl *ndev)
-{
-	struct amdxdna_dev *xdna = ndev->aie.xdna;
-	struct amdxdna_msg_buf_hdl *buf_hdl;
-	u32 size;
-	int ret;
-
-	aie4_free_ctx_restore_pool(ndev);
-
-	ret = aie4_msg_get_ctx_restore_pool_size(ndev, &size);
-	if (ret)
-		return ret;
-
-	if (!size)
-		return -ENODATA;
-
-	if (size > AIE4_MAX_CTX_RESTORE_POOL_SIZE) {
-		XDNA_ERR(xdna, "Ctx restore pool size 0x%x exceeds 0x%lx", size,
-			 AIE4_MAX_CTX_RESTORE_POOL_SIZE);
-		return -EFBIG;
-	}
-
-	buf_hdl = amdxdna_alloc_msg_buff(xdna, size);
-	if (IS_ERR(buf_hdl)) {
-		ret = PTR_ERR(buf_hdl);
-		XDNA_ERR(xdna, "Failed to alloc ctx restore pool, size 0x%x, ret %d",
-			 size, ret);
-		return ret;
-	}
-
-	memset(to_cpu_addr(buf_hdl, 0), 0, to_buf_size(buf_hdl));
-	amdxdna_cache_flush(to_cpu_addr(buf_hdl, 0), to_buf_size(buf_hdl));
-
-	ret = aie4_msg_get_ctx_restore_pool(ndev, to_dma_addr(buf_hdl, 0),
-					    to_buf_size(buf_hdl));
-	if (ret) {
-		amdxdna_free_msg_buff(buf_hdl);
-		return ret;
-	}
-
-	ndev->restore_pool_hdl = buf_hdl;
-	XDNA_DBG(xdna, "Saved ctx restore pool, size 0x%x", to_buf_size(buf_hdl));
-
-	return 0;
-}
-
-/*
- * Push the pool back before any context is recreated: a restore id means
- * nothing to firmware until its pool is in place. A VF cannot tell whether the
- * PF suspended firmware after it, so the pool is pushed on every resume.
- * Firmware that stayed up rejects it and still honours the ids. Any other
- * failure takes every entry with it, so drop the ids too.
- */
-static void aie4_restore_ctx_restore_pool(struct amdxdna_dev_hdl *ndev)
-{
-	struct amdxdna_msg_buf_hdl *buf_hdl = ndev->restore_pool_hdl;
-	int ret;
-
-	if (!buf_hdl)
-		return;
-
-	ret = aie4_msg_set_ctx_restore_pool(ndev, to_dma_addr(buf_hdl, 0),
-					    to_buf_size(buf_hdl));
-	if (ret == -EEXIST)
-		XDNA_DBG(ndev->aie.xdna, "Firmware kept its ctx restore pool");
-	else if (ret)
-		aie4_clear_ctx_restore_ids(ndev);
-
-	aie4_free_ctx_restore_pool(ndev);
 }
 
 int aie4_partition_create(struct amdxdna_dev_hdl *ndev, u32 col_start,
@@ -1768,32 +1658,29 @@ void aie4_hwctx_suspend_all(struct amdxdna_dev_hdl *ndev, int clean_jobs)
 	struct amdxdna_client *client;
 	struct amdxdna_hwctx *hwctx;
 	unsigned long hwctx_id;
+	unsigned long deadline;
 	int idx;
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
+	/* One deadline for all contexts, so suspend waits at most this long. */
+	deadline = jiffies + msecs_to_jiffies(AIE4_SUSPEND_DRAIN_TIMEOUT_MS);
 	amdxdna_for_each_client(xdna, client) {
 		idx = srcu_read_lock(&client->hwctx_srcu);
 		amdxdna_for_each_hwctx(client, hwctx_id, hwctx) {
-			/* clean up workers and drain running jobs */
-			if (clean_jobs) {
-				aie4_hwctx_destroy(hwctx, AIE4_HWCTX_ERROR);
-				aie4_hwctx_wait_for_running(hwctx);
-			} else {
-				/*
-				 * Park the ctx in firmware, then drop its jobs
-				 * if firmware preserved nothing.
-				 */
-				aie4_hwctx_destroy(hwctx, AIE4_HWCTX_GRACEFUL);
-				if (hwctx->priv->restore_state == AIE4_CTX_RESTORE_LOST)
-					aie4_hwctx_abort_jobs(hwctx);
+			/* Let the submitted jobs complete, then abort what is left. */
+			if (!clean_jobs && aie4_hwctx_drain(hwctx, deadline)) {
+				aie4_hwctx_destroy(hwctx, AIE4_HWCTX_NORMAL);
+				continue;
 			}
+			if (!clean_jobs)
+				XDNA_WARN(xdna, "ctx %s did not drain, aborting its jobs",
+					  hwctx->name);
+			aie4_hwctx_destroy(hwctx, AIE4_HWCTX_ERROR);
+			aie4_hwctx_wait_for_running(hwctx);
 		}
 		srcu_read_unlock(&client->hwctx_srcu, idx);
 	}
-
-	if (!clean_jobs && aie4_save_ctx_restore_pool(ndev))
-		aie4_clear_ctx_restore_ids(ndev);
 
 	XDNA_DBG(xdna, "Finished hwctx suspend");
 }
@@ -1816,8 +1703,6 @@ void aie4_hwctx_disconnect_all(struct amdxdna_dev_hdl *ndev)
 		}
 		srcu_read_unlock(&client->hwctx_srcu, idx);
 	}
-
-	aie4_free_ctx_restore_pool(ndev);
 }
 
 int aie4_hwctx_resume_all(struct amdxdna_dev_hdl *ndev)
@@ -1833,22 +1718,9 @@ int aie4_hwctx_resume_all(struct amdxdna_dev_hdl *ndev)
 	amdxdna_for_each_client(xdna, client) {
 		idx = srcu_read_lock(&client->hwctx_srcu);
 		amdxdna_for_each_hwctx(client, hwctx_id, hwctx) {
-			bool restore = hwctx->priv->restore_id;
-
 			ret = aie4_hwctx_create(hwctx);
-			/*
-			 * Firmware lost the state behind the restore id. Retry from
-			 * scratch only if the create sent the id and dropped it; an
-			 * earlier failure would repeat with the same id.
-			 */
-			if (ret && restore && !hwctx->priv->restore_id) {
-				XDNA_WARN(xdna, "ctx %s restore failed %d, recreating it",
-					  hwctx->name, ret);
-				ret = aie4_hwctx_create(hwctx);
-			}
 			if (ret)
 				goto error;
-			aie4_hwctx_resume_jobs(hwctx);
 		}
 		srcu_read_unlock(&client->hwctx_srcu, idx);
 	}
@@ -1885,7 +1757,6 @@ int aie4_hwctx_reconnect_all(struct amdxdna_dev_hdl *ndev)
 				return ret;
 			}
 
-			aie4_hwctx_resume_jobs(hwctx);
 			XDNA_INFO(xdna, "resumed hwctx_id %u", hwctx->priv->hw_ctx_id);
 		}
 		srcu_read_unlock(&client->hwctx_srcu, idx);
@@ -2056,8 +1927,6 @@ static int aie4_vf_resume(struct amdxdna_dev *xdna)
 		goto pci_disable;
 	}
 
-	aie4_restore_ctx_restore_pool(ndev);
-
 	ret = aie4_hwctx_resume_all(ndev);
 	if (ret) {
 		XDNA_ERR(xdna, "hwctx_resume failed %d", ret);
@@ -2095,8 +1964,6 @@ static int aie4_classic_resume(struct amdxdna_dev *xdna)
 		XDNA_ERR(xdna, "hw_start failed %d", ret);
 		goto pci_disable;
 	}
-
-	aie4_restore_ctx_restore_pool(ndev);
 
 	ret = aie4_hwctx_resume_all(ndev);
 	if (ret) {
@@ -2543,7 +2410,6 @@ static void aie4_vf_fini(struct amdxdna_dev *xdna)
 {
 	aie4_xdna_fini(xdna);
 	aie4_vf_hw_stop(xdna->dev_handle);
-	aie4_free_ctx_restore_pool(xdna->dev_handle);
 	amdxdna_async_events_free(&xdna->dev_handle->aie);
 }
 
@@ -2552,7 +2418,6 @@ static void aie4_classic_fini(struct amdxdna_dev *xdna)
 	amdxdna_pm_fini(xdna);
 	aie4_xdna_fini(xdna);
 	aie4_classic_hw_stop(xdna->dev_handle);
-	aie4_free_ctx_restore_pool(xdna->dev_handle);
 	amdxdna_async_events_free(&xdna->dev_handle->aie);
 	aie4_free_work_buffer(xdna->dev_handle);
 }
