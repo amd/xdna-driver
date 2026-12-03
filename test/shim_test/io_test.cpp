@@ -955,17 +955,12 @@ TEST_io_suspend_resume(device::id_type id, std::shared_ptr<device>& sdev, arg_ty
 }
 
 /*
- * Suspend destroys every live context gracefully and saves the firmware context
- * restore pool; resume writes the pool back and re-creates each context from the
- * restore id firmware handed out. Hold one context idle across two auto-suspend
- * windows and submit through it after each one.
- *
- * A driver that destroys contexts non-gracefully passes this too, since it
- * rebuilds them from scratch. Nothing exposes the restore id to user space, so
- * this guards the restore path against regressing rather than proving it ran.
+ * Suspend destroys every live context in firmware and resume creates it again.
+ * Hold one context idle across two auto-suspend windows and submit through it
+ * after each one.
  */
 void
-TEST_ctx_restore_across_suspend(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+TEST_ctx_across_suspend(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
 {
   auto dev = sdev.get();
   constexpr int cycles = 2;
@@ -983,28 +978,25 @@ TEST_ctx_restore_across_suspend(device::id_type id, std::shared_ptr<device>& sde
     boset->init_cmd(hwctx, false);
     boset->sync_before_run();
 
-    std::cout << "Submit command on the restored context" << std::endl;
+    std::cout << "Submit command on the recreated context" << std::endl;
     auto cbo = boset->get_bos()[IO_TEST_BO_CMD].tbo.get();
     hwq->submit_command(cbo->get());
     hwq->wait_command(cbo->get(), WAIT_CMD_NO_TIMEOUT);
 
     auto cpkt = reinterpret_cast<ert_start_kernel_cmd *>(cbo->map());
     if (cpkt->state != ERT_CMD_STATE_COMPLETED) {
-      throw std::runtime_error("command failed on the restored context in cycle "
+      throw std::runtime_error("command failed on the recreated context in cycle "
         + std::to_string(i) + ", state=" + std::to_string(cpkt->state));
     }
   }
 }
 
 /*
- * The firmware restore pool is device-wide and takes one entry per gracefully
- * destroyed context, so a single context only ever fills the first slot. Hold
- * several idle across one auto-suspend window and submit through each after the
- * resume, so the pool is saved and handed back with every entry populated and
- * each context is recreated from its own restore id.
+ * Hold several contexts idle across one auto-suspend window and submit through
+ * each after the resume, so every one of them is recreated.
  */
 void
-TEST_multi_ctx_restore_across_suspend(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+TEST_multi_ctx_across_suspend(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
 {
   auto dev = sdev.get();
   constexpr int num_ctx = 4;
@@ -1021,7 +1013,7 @@ TEST_multi_ctx_restore_across_suspend(device::id_type id, std::shared_ptr<device
     boset->init_cmd(*ctxs[i], false);
     boset->sync_before_run();
 
-    std::cout << "Submit command on restored context " << i << std::endl;
+    std::cout << "Submit command on recreated context " << i << std::endl;
     auto cbo = boset->get_bos()[IO_TEST_BO_CMD].tbo.get();
     auto hwq = ctxs[i]->get()->get_hw_queue();
     hwq->submit_command(cbo->get());
@@ -1029,21 +1021,16 @@ TEST_multi_ctx_restore_across_suspend(device::id_type id, std::shared_ptr<device
 
     auto cpkt = reinterpret_cast<ert_start_kernel_cmd *>(cbo->map());
     if (cpkt->state != ERT_CMD_STATE_COMPLETED) {
-      throw std::runtime_error("command failed on restored context "
+      throw std::runtime_error("command failed on recreated context "
         + std::to_string(i) + ", state=" + std::to_string(cpkt->state));
     }
   }
 }
 
 /*
- * A context gracefully destroyed by suspend still owns firmware restore data,
- * and there is no message to release one entry on its own. Destroying such a
- * context has to resume the device first so the destroy reaches firmware and
- * the entry is reclaimed, rather than orphaning it until the next suspend.
- *
- * Let a context be suspended, destroy it from there, and then make sure the
- * device still works. This covers the forced resume in the destroy ioctl; the
- * reclaim itself is not visible to user space.
+ * Suspend already destroyed the context in firmware, so destroying it while the
+ * device is suspended only releases the driver's side. Let a context be
+ * suspended, destroy it from there, and then make sure the device still works.
  */
 void
 TEST_ctx_destroy_while_suspended(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
@@ -1058,7 +1045,7 @@ TEST_ctx_destroy_while_suspended(device::id_type id, std::shared_ptr<device>& sd
     std::cout << "Destroy the suspended context" << std::endl;
   }
 
-  // The destroy above had to resume the device; a fresh context must still run.
+  // A fresh context must still run after the destroy above.
   hw_ctx hwctx{dev, "nop"};
   auto boset = create_bo_set_for_device(dev, false, "nop");
   boset->init_cmd(hwctx, false);

@@ -90,8 +90,8 @@ void TEST_write_to_readonly_uptr_bo(device::id_type, std::shared_ptr<device>&, a
 void TEST_io_suspend_resume(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_vf_no_runtime_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_pf_awake_with_vfs(device::id_type, std::shared_ptr<device>&, arg_type&);
-void TEST_ctx_restore_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
-void TEST_multi_ctx_restore_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_ctx_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_multi_ctx_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_ctx_destroy_while_suspended(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_shim_umq_vadd(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_shim_umq_memtiles(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1714,11 +1714,11 @@ std::vector<test_case> test_list {
   },
   // The virtio-gpu guest shim has no auto-suspend of its own and reports the
   // host's power state, so this needs the native driver.
-  test_case{ "hw context survives auto-suspend (graceful destroy and restore)", {},
-    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_ctx_restore_across_suspend, {}
+  test_case{ "hw context survives auto-suspend", {},
+    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_ctx_across_suspend, {}
   },
-  test_case{ "multiple hw contexts survive auto-suspend (restore pool)", {},
-    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_multi_ctx_restore_across_suspend, {}
+  test_case{ "multiple hw contexts survive auto-suspend", {},
+    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_multi_ctx_across_suspend, {}
   },
   test_case{ "destroy a hw context while the device is auto-suspended", {},
     TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_ctx_destroy_while_suspended, {}
