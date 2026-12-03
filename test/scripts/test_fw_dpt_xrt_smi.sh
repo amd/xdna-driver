@@ -20,9 +20,10 @@
 # WARNs. The debugfs-node tests (fw_log_level / fw_log_dump_to_dmesg
 # nodes, dump-to-dmesg streaming, dynamic_debug tail-trace) and the
 # runtime-PM and full-logging ring-wrap soak groups from the original
-# are intentionally NOT ported: this script touches no debugfs path and
-# never swaps firmware or reloads the driver, so it is safe to run in
-# CI against a stock install.
+# are intentionally NOT ported: this script writes no debugfs path, reads
+# only fw_log_dump_to_dmesg (to rule out a dmesg dump in the one-shot
+# refresh groups), and never swaps firmware or reloads the driver, so it
+# is safe to run in CI against a stock install.
 #
 # Default invocation runs both the firmware-log and firmware
 # event-trace groups; pass -log to restrict to log-only or -trace to
@@ -490,23 +491,13 @@ FW_LOG_LEVEL_CAP_RE='(compile-time logging level limit|above[^\n]*logging level 
 #   aie2: parsed row with numeric level "4:dbg"
 FW_LOG_DBG_ENTRY_RE='(^\[[A-Za-z0-9]+\][[:space:]]+D:[[:space:]])|([[:space:]]4:dbg([[:space:]]|$))'
 
-# Watch-prime the on-demand ring tail, drain once, and echo the level
-# from the MOST RECENT firmware level-change confirmation (or "" if none
-# is present). The fw-log ring runs no-IRQ so the tail is only serviced
-# by an active --watch poll; the short background watch below advances it
-# before the oneshot drain. Using the last confirmation makes this robust
-# to non-monotonic sweeps: the latest transition wins.
+# Give the firmware a moment to write its confirmation, drain once, and
+# echo the level from the MOST RECENT firmware level-change confirmation
+# (or "" if none is present). Using the last confirmation makes this
+# robust to non-monotonic sweeps: the latest transition wins.
 fw_log_confirmed_level() {
     local out="${TMPDIR_}/fw_log_confirm.out"
-    local wpid
-    LD_LIBRARY_PATH="${XRT_SMI_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-        "${XRT_SMI_BIN}" --advanced examine -d "${BDF}" --firmware-log --watch \
-        >/dev/null 2>/dev/null &
-    wpid=$!
     sleep 1
-    kill -TERM "${wpid}" 2>/dev/null || true
-    wait "${wpid}" 2>/dev/null || true
-
     : >"${out}"
     LD_LIBRARY_PATH="${XRT_SMI_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
         timeout 5s "${XRT_SMI_BIN}" --advanced examine -d "${BDF}" \
@@ -952,13 +943,6 @@ teardown() {
 # handful of level-change entries, then read the ring once with xrt-smi
 # examine --firmware-log and assert the parsed output has the expected
 # per-entry shape.
-#
-# The fw-log ring runs in no-IRQ mode ("tail updates on demand only"), so
-# the ring tail is advanced by the driver's on-demand poll, which is
-# driven by an active --watch consumer. A bare oneshot examine therefore
-# returns an empty ring unless the tail has recently been serviced, so
-# each attempt primes the ring with a short background --watch while
-# generating activity, stops it, then drains once.
 test_fw_log_examine_oneshot() {
     group "fw_log: examine oneshot"
 
@@ -967,21 +951,13 @@ test_fw_log_examine_oneshot() {
     local out="${TMPDIR_}/log_oneshot.out"
     local err="${TMPDIR_}/log_oneshot.err"
 
-    local start finish elapsed rc attempt entries wpid
+    local start finish elapsed rc attempt entries
     rc=0
     entries=0
     elapsed=0
     for attempt in 1 2 3; do
-        # Prime the ring: a short background --watch runs the driver's
-        # poll so the tail advances while we emit level-change entries.
-        LD_LIBRARY_PATH="${XRT_SMI_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-            "${XRT_SMI_BIN}" --advanced examine -d "${BDF}" --firmware-log --watch \
-            >/dev/null 2>/dev/null &
-        wpid=$!
         fw_log_activity_burst 3
         sleep 1
-        kill -TERM "${wpid}" 2>/dev/null || true
-        wait "${wpid}" 2>/dev/null || true
 
         : >"${out}"; : >"${err}"
         start=$(date +%s)
@@ -1393,16 +1369,9 @@ test_fw_log_level4() {
         sleep 0.1
     done
 
-    # Drain the firmware log (watch-primed).
+    # Drain the firmware log.
     local out="${TMPDIR_}/log_level4.out"
-    local wpid
-    LD_LIBRARY_PATH="${XRT_SMI_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-        "${XRT_SMI_BIN}" --advanced examine -d "${BDF}" --firmware-log --watch \
-        >/dev/null 2>/dev/null &
-    wpid=$!
     sleep 1
-    kill -TERM "${wpid}" 2>/dev/null || true
-    wait "${wpid}" 2>/dev/null || true
     : >"${out}"
     LD_LIBRARY_PATH="${XRT_SMI_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
         timeout 5s "${XRT_SMI_BIN}" --advanced examine -d "${BDF}" \
@@ -1580,30 +1549,18 @@ test_fw_trace_examine_oneshot() {
     info "trace activity: shim_test ${SHIM_TEST_CASE} pid=${activity_pid}"
     sleep 1
 
-    # Like fw-log on aie4, the trace ring tail is serviced on demand by an
-    # active --watch poll (no-IRQ mode), so a bare oneshot reads empty even
-    # while a workload drives events. Each attempt runs a short background
-    # --watch to prime the tail while shim_test generates NPU IO, stops it,
-    # then drains once. shim_test is relaunched if it finished, so the ring
-    # keeps being fed. Each drain must still return within 5s (no hang).
-    local start finish elapsed rc attempt bytes entries wpid
+    # shim_test is relaunched if it finished, so the ring keeps being fed.
+    # Each drain must return within 5s (no hang).
+    local start finish elapsed rc attempt bytes entries
     rc=0
     entries=0
     elapsed=0
     for attempt in 1 2 3 4 5 6; do
-        # Keep the workload feeding the ring.
         if ! kill -0 "${activity_pid}" 2>/dev/null; then
             shim_test_kill_bg "${activity_pid}"
             activity_pid=$(shim_test_run_bg "${activity_log}")
         fi
-        # Prime the on-demand ring tail with a short background watch.
-        LD_LIBRARY_PATH="${XRT_SMI_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-            "${XRT_SMI_BIN}" --advanced examine -d "${BDF}" --event-trace --watch \
-            >/dev/null 2>/dev/null &
-        wpid=$!
         sleep 2
-        kill -TERM "${wpid}" 2>/dev/null || true
-        wait "${wpid}" 2>/dev/null || true
 
         : >"${out}"; : >"${err}"
         start=$(date +%s)
@@ -2725,6 +2682,132 @@ test_fw_dpt_watcher_sleeps() {
 }
 
 # ---------------------------------------------------------------------------
+# One-shot read tail refresh
+# ---------------------------------------------------------------------------
+
+# Echo "pid=<pid> tid=<tid>" for the first thread anywhere on the host that
+# is parked in the DPT wait path, or nothing. Every process is checked, not
+# only this script's xrt-smi: a reader parked by anyone else holds the same
+# poll timer.
+dpt_host_parked_reader() {
+    local pdir pid tid
+    for pdir in /proc/[0-9]*; do
+        pid="${pdir#/proc/}"
+        tid=$(dpt_parked_tid "${pid}")
+        [[ -n "${tid}" ]] || continue
+        printf 'pid=%s tid=%s' "${pid}" "${tid}"
+        return 0
+    done
+    return 0
+}
+
+# Echo the number of entries a bare one-shot read of channel $1 (the xrt-smi
+# flag, --firmware-log or --event-trace) returns. Returns 1 if the read fails.
+dpt_oneshot_entries() {
+    local feature="$1" out="${TMPDIR_}/oneshot_refresh.out" re
+    if [[ "${feature}" == "--firmware-log" ]]; then
+        re="${FW_LOG_XRTSMI_RE}"
+    else
+        re="${FW_TRACE_XRTSMI_RE}"
+    fi
+    : >"${out}"
+    LD_LIBRARY_PATH="$(xrt_smi_ld_path)" timeout 5s "${XRT_SMI_BIN}" \
+        --advanced examine -d "${BDF}" "${feature}" >"${out}" 2>/dev/null \
+        || return 1
+    grep -cE "${re}" "${out}" || true
+}
+
+# A bare one-shot read must return entries written since the last tail
+# update. The tail otherwise moves only on a firmware watermark note, on the
+# poll timer a --watch reader or a dmesg dump runs, and on suspend and
+# resume. With all of those ruled out, a second read after new activity
+# returns more entries than the first only if the read refreshed the tail.
+#
+# $1 is the xrt-smi channel flag, $2 the group name prefix.
+test_fw_dpt_oneshot_refresh() {
+    local feature="$1" name="$2"
+    local dump="/sys/kernel/debug/accel/${BDF}/fw_log_dump_to_dmesg"
+    local susp="/sys/bus/pci/devices/${BDF}/power/runtime_suspended_time"
+    local parked first second susp0 susp1 pid
+
+    group "${name}: one-shot read refreshes the tail"
+
+    if [[ "${feature}" == "--event-trace" && -z "${SHIM_TEST_BIN}" ]]; then
+        skip "shim_test not resolved; no trace activity to read (pass --shim-test <path>)"
+        return
+    fi
+    if ! dpt_stack_probe_available; then
+        skip "kernel stacks not readable; cannot rule out a parked reader"
+        return
+    fi
+
+    dpt_quiesce_leftover_readers
+
+    # Restart the channel so the ring starts fresh and the small amount of
+    # activity below cannot reach the watermark. For the log channel this
+    # also drops a dmesg-dump consumer.
+    if [[ "${feature}" == "--firmware-log" ]]; then
+        fw_log_disable
+        fw_log_set_level 3 || { fail "configure --firmware-log --enable failed"; return; }
+    else
+        trace_force_disable
+        xrt_smi --advanced configure -d "${BDF}" --event-trace --enable \
+            --categories all >/dev/null 2>&1 \
+            || { fail "configure --event-trace --enable failed"; return; }
+    fi
+
+    # The dmesg dump runs on the log channel only.
+    if [[ "${feature}" == "--firmware-log" ]] \
+       && [[ "$(cat "${dump}" 2>/dev/null)" != "0" ]]; then
+        skip "cannot confirm fw_log_dump_to_dmesg is off; its poll timer refreshes the tail"
+        return
+    fi
+    parked=$(dpt_host_parked_reader)
+    if [[ -n "${parked}" ]]; then
+        skip "a reader is parked in the DPT wait path (${parked});" \
+             "its poll timer refreshes the tail"
+        return
+    fi
+
+    susp0=$(cat "${susp}" 2>/dev/null) || susp0=""
+
+    # Let the worker queued by the enable run before the first read.
+    sleep 1
+    first=$(dpt_oneshot_entries "${feature}") \
+        || { fail "first one-shot examine ${feature} failed"; return; }
+
+    if [[ "${feature}" == "--firmware-log" ]]; then
+        fw_log_activity_burst 3
+    else
+        pid=$(shim_test_run_bg "${TMPDIR_}/oneshot_refresh_activity.log")
+        dpt_wait_pid_ms "${pid}" 60000 || true
+        shim_test_kill_bg "${pid}"
+    fi
+
+    second=$(dpt_oneshot_entries "${feature}") \
+        || { fail "second one-shot examine ${feature} failed"; return; }
+    susp1=$(cat "${susp}" 2>/dev/null) || susp1=""
+    info "one-shot entries: ${first} before activity, ${second} after"
+
+    if [[ -z "${susp0}" || "${susp0}" != "${susp1}" ]]; then
+        skip "inconclusive: runtime_suspended_time ${susp0:-?} -> ${susp1:-?};" \
+             "suspend and resume refresh the tail"
+    elif (( second > first )); then
+        pass "second one-shot read returned new entries"
+    else
+        if [[ "${feature}" == "--event-trace" ]]; then
+            emit_snippet "shim_test activity (tail):" \
+                "$(tail -n 20 "${TMPDIR_}/oneshot_refresh_activity.log" 2>/dev/null || true)" 20
+        fi
+        fail "second one-shot read returned no new entries; the read did not refresh the tail"
+    fi
+
+    if [[ "${feature}" == "--event-trace" ]]; then
+        trace_force_disable
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 
@@ -2813,9 +2896,18 @@ main() {
         test_fw_dpt_cross_channel_teardown
     fi
 
-    # Last: it needs a quiet ring to measure against, which means dropping
-    # the log level under the other groups' feet.
+    # After the other groups: it needs a quiet ring to measure against,
+    # which means dropping the log level under the other groups' feet.
     test_fw_dpt_watcher_sleeps
+
+    # Last: these quiesce the --watch readers earlier groups leave behind
+    # and restart the channel.
+    if [[ "${MODE}" != "trace-only" ]]; then
+        test_fw_dpt_oneshot_refresh --firmware-log fw_log
+    fi
+    if [[ "${MODE}" != "log-only" ]]; then
+        test_fw_dpt_oneshot_refresh --event-trace fw_trace
+    fi
 }
 
 main "$@"
