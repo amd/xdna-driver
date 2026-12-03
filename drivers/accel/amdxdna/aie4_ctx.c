@@ -1141,27 +1141,49 @@ static u64 publish_cmd(struct amdxdna_hwctx *hwctx)
 	return wi;
 }
 
-static int wait_till_seq_completed(struct amdxdna_hwctx *hwctx, u64 seq)
+static int wait_till_seq_completed(struct amdxdna_hwctx *hwctx, u64 seq, bool killable)
 {
 	struct cert_comp *cert_comp;
 	int ret;
 
 	/*
-	 * Freezable + interruptible: the submit path (wait_till_connected_hsa_not_full)
-	 * reaches here while holding hwctx_srcu, and ctx teardown blocks on
-	 * synchronize_srcu(), so a signal (e.g. the app being killed) must be
-	 * able to unwind the wait - otherwise a full queue with a silent CERT
-	 * would hang the submitter in D state and stall teardown forever.
-	 * TASK_FREEZABLE lets the freezer suspend this wait in place during
-	 * S3/S4 instead of aborting the suspend.  Harmless for the job worker
-	 * kthread (never gets a signal; simply freezes/thaws around it).
+	 * Without @killable (the job worker, and a submitter before any command
+	 * of its job is published) the wait is interruptible: the submit path
+	 * (wait_till_connected_hsa_not_full) reaches here while holding
+	 * hwctx_srcu, and ctx teardown blocks on synchronize_srcu(), so a signal
+	 * (e.g. the app being killed) must be able to unwind the wait. It is not
+	 * freezable: a submitter frozen here would keep its job counted in
+	 * job_submit_cnt until resume, and suspend's drain and the MMU notifier
+	 * wait on that count. The freezer's wakeup unwinds it instead, before any
+	 * of the job is published, and the ioctl restarts after resume. The job
+	 * worker never gets a signal and is not frozen.
+	 *
+	 * A submitter that already published part of a chain passes @killable:
+	 * frozen or unwound by an ordinary signal there, it would leave a chain
+	 * without its last command, which cannot complete until the submitter
+	 * runs again. It waits killably, which the freezer cannot freeze either.
+	 * The wait ends when the previous chain completes, or when a reset or
+	 * teardown disconnects the ctx. A queue that stops making progress, for
+	 * example a chain left without its last command or a stalled CERT, is
+	 * timed out by firmware's context-level timeout (2 s), which does not
+	 * depend on the CERT opcode checker (cert_timeout_ms): CERT reports a chain
+	 * complete only after its last command, so a chain left without one times
+	 * out too. The reset of the ctx then ends the wait. The driver does not
+	 * enforce that timeout, so a fatal signal still unwinds the wait; the dying
+	 * task's file release then destroys the ctx and fails the job, and if
+	 * firmware is dead, the destroy message times out instead of blocking.
 	 */
 	cert_comp = aie4_get_cert_comp(hwctx);
 	if (!cert_comp)
 		return -EAGAIN;
 
-	ret = wait_event_freezable(cert_comp->waitq,
-				   check_cmd_done(hwctx, seq, cert_comp));
+	if (killable) {
+		ret = wait_event_killable(cert_comp->waitq,
+					  check_cmd_done(hwctx, seq, cert_comp));
+	} else {
+		ret = wait_event_interruptible(cert_comp->waitq,
+					       check_cmd_done(hwctx, seq, cert_comp));
+	}
 	if (ret) {
 		aie4_put_cert_comp(cert_comp);
 		return ret;	/* -ERESTARTSYS: signal on the submit path */
@@ -1188,7 +1210,9 @@ static int wait_till_connected_hsa_not_full(struct amdxdna_hwctx *hwctx,
 	do {
 		mutex_unlock(&priv->io_lock);
 		if (!hsa_not_full) {
-			ret = wait_till_seq_completed(hwctx, wi - CTX_MAX_CMDS);
+			/* Killable once part of the chain is published. */
+			ret = wait_till_seq_completed(hwctx, wi - CTX_MAX_CMDS,
+						      !wait_through_reset);
 			if (ret && ret != -EAGAIN) {
 				mutex_lock(&priv->io_lock);
 				return ret;
@@ -1197,33 +1221,46 @@ static int wait_till_connected_hsa_not_full(struct amdxdna_hwctx *hwctx,
 				hsa_not_full = true;
 		}
 		/*
-		 * Disconnected: wait for the ctx to reconnect. A suspend/resume or TDR
-		 * recreate relinks cert_comp (the connected sentinel) after republishing
-		 * the doorbell; block here transparently across it. The first command of
-		 * a job (wait_through_reset) waits out the recreate so a not-yet-published
-		 * submit survives a reset and runs on the fresh ctx - the queue indices
-		 * are continuous across the recreate (create does not reset them; the
-		 * drain advances read_index to write_index), so the already-sampled wi
-		 * stays valid. Once a prefix is published (!wait_through_reset) a reset
-		 * must instead unwind with -ECONNRESET: the chain cannot be split across
-		 * the reset, and the SUBMITTING submitter must release pending_head so
-		 * that aie4_hwctx_wait_for_running() does not block on it.
-		 * aie4_hwctx_destroy() wakes job_list_wq after setting has_reset so a
-		 * parked submitter re-checks. Never spins; cert_comp is published after
-		 * the doorbell on create. A ctx aborted by aie4_hwctx_abort() never
-		 * reconnects, so every submitter unwinds with -ENODEV instead.
+		 * Disconnected, before any command of the job is published
+		 * (wait_through_reset): wait for the ctx to reconnect. A suspend/resume
+		 * or TDR recreate relinks cert_comp (the connected sentinel) after
+		 * republishing the doorbell; block here transparently across it, so a
+		 * not-yet-published submit survives a reset and runs on the fresh ctx -
+		 * the queue indices are continuous across the recreate (create does not
+		 * reset them; the drain advances read_index to write_index), so the
+		 * already-sampled wi stays valid. Never spins; cert_comp is published
+		 * after the doorbell on create. A ctx aborted by aie4_hwctx_abort()
+		 * never reconnects, so the submitter unwinds with -ENODEV instead.
+		 * Interruptible, not freezable, as in wait_till_seq_completed().
 		 */
-		ret = wait_event_freezable(priv->job_list_wq,
-					   aie4_hwctx_connected(hwctx) ||
-					   READ_ONCE(priv->dead) ||
-					   (!wait_through_reset &&
-					    aie4_hwctx_has_reset(hwctx)));
+		if (wait_through_reset) {
+			ret = wait_event_interruptible(priv->job_list_wq,
+						       aie4_hwctx_connected(hwctx) ||
+						       READ_ONCE(priv->dead));
+			mutex_lock(&priv->io_lock);
+			if (ret)
+				return ret;
+			if (READ_ONCE(priv->dead))
+				return -ENODEV;
+			continue;
+		}
+
+		/*
+		 * Disconnected once a prefix is published: do not wait for a
+		 * reconnect, unwind. The chain cannot be split across a reset, and
+		 * the SUBMITTING submitter must release pending_head so that
+		 * aie4_hwctx_wait_for_running() does not block on it. Every
+		 * disconnect such a submitter can see is a reset or an abort, which
+		 * set has_reset or dead before unlinking cert_comp. A suspend cannot
+		 * disconnect it: the freezer cannot freeze it here, so it finishes
+		 * publishing before suspend destroys the ctx, and runtime suspend
+		 * waits for its job to be freed.
+		 */
 		mutex_lock(&priv->io_lock);
-		if (ret)
-			return ret;
-		if (READ_ONCE(priv->dead))
-			return -ENODEV;
-		if (!wait_through_reset && aie4_hwctx_has_reset(hwctx)) {
+		if (!aie4_hwctx_connected(hwctx)) {
+			if (READ_ONCE(priv->dead))
+				return -ENODEV;
+			drm_WARN_ON_ONCE(&xdna->ddev, !aie4_hwctx_has_reset(hwctx));
 			XDNA_DBG(xdna, "ctx %s reset while submitting; unwinding -ECONNRESET",
 				 hwctx->name);
 			return -ECONNRESET;
@@ -1472,7 +1509,8 @@ static int submit_one_cmd(struct amdxdna_hwctx *hwctx,
 	/*
 	 * Block until a queue slot is free and the ctx is connected (io_lock is
 	 * dropped across the sleeps inside and re-acquired). It fails with
-	 * -ERESTARTSYS on a signal (e.g. the app being killed), -ECONNRESET on a
+	 * -ERESTARTSYS on a signal - any signal for the first command of a job,
+	 * only a fatal one once part of a chain is published - -ECONNRESET on a
 	 * reset after part of a chain was published, or -ENODEV once the ctx is
 	 * aborted for destroy.
 	 */
@@ -1668,7 +1706,7 @@ static void job_worker(struct work_struct *work)
 	while ((job = peek_running_job(hwctx))) {
 		u64 ri;
 
-		wait_till_seq_completed(hwctx, job->seq);
+		wait_till_seq_completed(hwctx, job->seq, false);
 		ri = get_read_index(hwctx);
 		if (ri > job->seq) {
 			trace_xdna_job_queue(hwctx->name, job->seq,
@@ -1684,9 +1722,8 @@ static void job_worker(struct work_struct *work)
 			 * dangling runlist and advances read_index past it - so
 			 * report it ABORT, not a false completion. If no such
 			 * command follows, read_index never advances and we stay
-			 * parked in wait_till_seq_completed() above until the
-			 * user's wait_command() times out and breaks the wait
-			 * (or ctx teardown reaps it).
+			 * parked in wait_till_seq_completed() above until
+			 * firmware times out the ctx and its reset drains it.
 			 */
 			if (job->aie4_job_state != AIE4_JOB_STATE_SUBMITTED)
 				job_abort(job);
@@ -1891,14 +1928,14 @@ static int submit_job_cmds(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job
 		}
 		/*
 		 * submit_one_cmd() blocks in wait_till_connected_hsa_not_full() until the
-		 * ctx is connected and a slot is free, so a concurrent suspend/disconnect
-		 * is waited out inline rather than returned here. The first sub-command
-		 * (i == 0, nothing published yet) waits through a TDR reset and runs on
-		 * the recreated ctx; a later sub-command returns -ECONNRESET if a reset
-		 * landed while waiting for a slot, so the published prefix is not split
-		 * across the reset. It also returns -ERESTARTSYS on a signal, or a
-		 * validation error. Break on any; a published prefix is then reaped by
-		 * the job worker's reset drain (see below).
+		 * ctx is connected and a slot is free. The first sub-command (i == 0,
+		 * nothing published yet) waits out a suspend or TDR reset and runs on
+		 * the recreated ctx, and returns -ERESTARTSYS on any signal. A later
+		 * sub-command does not wait for a reconnect: it returns -ECONNRESET on a
+		 * reset or -ENODEV on an abort, so the published prefix is not split
+		 * across the reset, and -ERESTARTSYS only on a fatal signal. A
+		 * validation error is returned too. Break on any; a published prefix is
+		 * then reaped by the job worker's reset drain (see below).
 		 */
 		ret = submit_one_cmd(hwctx, abo, i + 1 == ccnt, i == 0, &job->seq);
 		amdxdna_gem_put_obj_async(abo);
@@ -2022,19 +2059,21 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 
 	/*
 	 * Wait until this job is at the head of the pending list before touching
-	 * the queue (see enqueue_pending_job).  Freezable so the freezer can
-	 * suspend a parked submitter in place across S3/S4 rather than aborting
-	 * the suspend; still interruptible so a signal (app exit/kill/^C) unwinds
-	 * it and does not keep ctx teardown (synchronize_srcu) blocked.  No
+	 * the queue (see enqueue_pending_job).  Interruptible so a signal (app
+	 * exit/kill/^C) unwinds it and does not keep ctx teardown
+	 * (synchronize_srcu) blocked.  Not freezable: the freezer's wakeup unwinds
+	 * it too, so a frozen submitter never keeps its job counted in
+	 * job_submit_cnt across suspend (see wait_till_seq_completed()).  No
 	 * disconnect check is needed here: submit_one_cmd() waits on the connected
 	 * sentinel in wait_till_connected_hsa_not_full(), so a submit onto a
 	 * torn-down ctx blocks until reconnect instead of publishing onto a dead
-	 * doorbell (a published-prefix chain then unwinds with -ECONNRESET; a signal
-	 * unwinds it meanwhile).
+	 * doorbell. A chain with part of it published does not wait for a
+	 * reconnect: it unwinds with -ECONNRESET or -ENODEV, and only a fatal
+	 * signal interrupts it meanwhile.
 	 */
 	enqueue_pending_job(hwctx, job);
-	ret = wait_event_freezable(priv->job_list_wq,
-				   READ_ONCE(priv->pending_head) == job);
+	ret = wait_event_interruptible(priv->job_list_wq,
+				       READ_ONCE(priv->pending_head) == job);
 	if (ret)
 		goto put_mm_dec;
 
