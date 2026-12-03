@@ -118,44 +118,27 @@ static struct cert_comp *aie4_get_cert_comp(struct amdxdna_hwctx *hwctx)
 }
 
 /*
- * Returns the restore id firmware handed back - non-zero once the state has
- * been parked for a later replay, 0 when the context is gone but nothing was
- * preserved - or a negative errno if firmware did not confirm the destroy.
+ * Returns 0, or a negative errno if firmware did not confirm the destroy.
  *
  * A negative errno does not mean the context survived.  Firmware keeps tearing
  * a context down even when it reports an error, and resets the AIE4 if that is
  * what it takes, so the caller treats the ctx as gone on every reply.  Most
  * errors are parameter checks - an id that does not exist or belongs to another
  * VF - which leave nothing behind to retry.
- *
- * NO_RESTORE is a non-zero status but not a failed message: the ctx is torn
- * down and its resources released, so it maps to an id of 0.  A ctx that
- * failed to preempt is reported separately, as an async error event.  See
- * aie4_hwctx_destroy() for what the caller does with each reply.
  */
-static int aie4_msg_destroy_context(struct amdxdna_dev_hdl *ndev, u32 hw_context_id,
-				    bool graceful)
+static int aie4_msg_destroy_context(struct amdxdna_dev_hdl *ndev, u32 hw_context_id)
 {
 	DECLARE_AIE_MSG(aie4_msg_destroy_hw_context, AIE4_MSG_OP_DESTROY_HW_CONTEXT);
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
 	int ret;
 
 	req.hw_context_id = hw_context_id;
-	req.graceful_flag = FIELD_PREP(AIE4_MSG_GRACEFUL_FLAG, graceful);
 	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
-	if (ret) {
-		if (graceful && resp.status == AIE4_MSG_STATUS_NO_RESTORE) {
-			XDNA_DBG(xdna, "ctx id %d destroyed, nothing to restore",
-				 hw_context_id);
-			return 0;
-		}
-
+	if (ret)
 		XDNA_WARN(xdna, "destroy ctx id %d failed %d, status 0x%x",
 			  hw_context_id, ret, resp.status);
-		return ret;
-	}
 
-	return graceful ? resp.restore_id : 0;
+	return ret;
 }
 
 /* Release the debug buffer of @type, taken on attach. */
@@ -351,7 +334,6 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx)
 	req.pasid = aie4_msg_pasid(client);
 	req.priority_band = aie4_qos2dev_priority_band(hwctx->qos.priority);
 	req.priority_level = aie4_band_to_priority_level(req.priority_band);
-	req.restore_id = priv->restore_id;
 	hsa_addr = priv->drv_umq_buf ? priv->drv_umq_buf->dma_addr :
 				       amdxdna_gem_dev_addr(priv->umq_bo);
 	req.hsa_addr_high = upper_32_bits(hsa_addr);
@@ -361,12 +343,6 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx)
 		 req.pasid, req.request_num_tiles, req.hsa_addr_high, req.hsa_addr_low);
 
 	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
-	/*
-	 * Clear the id and state even on failure: the reply does not say whether
-	 * firmware consumed the id, and a create with a consumed id is rejected.
-	 */
-	priv->restore_id = 0;
-	priv->restore_state = AIE4_CTX_RESTORE_NONE;
 	if (ret) {
 		XDNA_ERR(xdna, "create ctx failed: %d", ret);
 		goto err_partition;
@@ -382,7 +358,7 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx)
 	/* setup interrupt completion per msix index */
 	cert_comp = aie4_lookup_cert_comp(ndev, resp.job_complete_msix_idx);
 	if (IS_ERR(cert_comp)) {
-		aie4_msg_destroy_context(ndev, resp.hw_context_id, false);
+		aie4_msg_destroy_context(ndev, resp.hw_context_id);
 		ret = PTR_ERR(cert_comp);
 		goto err_partition;
 	}
@@ -420,7 +396,7 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx)
 		if (ret) {
 			mutex_unlock(&priv->io_lock);
 			aie4_put_cert_comp(cert_comp);
-			aie4_msg_destroy_context(ndev, resp.hw_context_id, false);
+			aie4_msg_destroy_context(ndev, resp.hw_context_id);
 			/* Match a clean teardown so a later fini does not re-destroy. */
 			priv->hw_ctx_id = CTX_INVALID_ID;
 			hwctx->fw_ctx_id = -1;
@@ -473,72 +449,14 @@ static bool aie4_hwctx_has_reset(struct amdxdna_hwctx *hwctx)
 	return READ_ONCE(hwctx->priv->has_reset);
 }
 
-/*
- * Driver suspend gracefully destroys the in-flight hwctx so that the
- * subsequent resume can bring those hwctx back properly.
- *
- * The graceful flag asks firmware to clean up an in-flight hwctx gracefully:
- * stop it at a preemption point rather than mid-job, and save its state so a
- * later create can pick it up. It handles the following scenarios:
- *
- * No | firmware reply           | destroy returns | suspend        | resume
- * ---|--------------------------|-----------------|----------------|---------------------------
- * 1  | SUCCESS, restore_id != 0 | restore id      | save ctx state | restore ctx, resume jobs
- * 2  | NO_RESTORE (status 0x4)  | 0               | abort jobs     | new ctx, jobs were aborted
- * 3  | ERROR (status 0x1)       | -EINVAL         | log error      | new ctx, restart jobs
- * 4  | no reply (timeout)       | -ETIME          | log error      | new ctx, restart jobs
- *
- * Row 1: firmware returns SUCCESS with a nonzero restore id when it has
- * preempted the ctx and saved the ctx state. The state goes into the firmware
- * context restore pool. A firmware suspend wipes that pool, so the driver
- * copies the pool into a buffer of its own before the power transition
- * happens. On resume the driver writes back the restore pool to firmware
- * before creating any ctx. The create ctx request from the driver passes the
- * restore id to firmware, which then restores the state from the pool, and
- * the in-flight job carries on from where it was preempted.
- *
- * Row 2: firmware returns NO_RESTORE when it cannot preempt the ctx, so it
- * never reaches a point where the state can be saved. NO_RESTORE means
- * firmware destroyed the ctx without preserving it, so its parked jobs can no
- * longer be re-driven and hence suspend aborts them. The resume then builds an
- * empty ctx. Aborting sets each command to ERT_CMD_STATE_ABORT, so user space
- * gets its commands back instead of waiting on them, and has to resubmit.
- *
- * Rows 3 and 4: firmware returns ERROR, or does not reply in time. Neither
- * saves any state, but the ctx is still gone: firmware keeps destroying a ctx
- * even when it reports an error. Nothing can stop the suspend here anyway -
- * aie4_hwctx_destroy() returns void, so the failure never reaches it - and the
- * power transition wipes firmware state regardless. The jobs stay queued, and
- * resume builds a new ctx and runs them again from the start. This is what the
- * driver did before graceful destroy and is kept unchanged; escalating
- * repeated destroy errors to a device reset is left to a later change.
- *
- * All four rows are graceful destroys; a non-graceful destroy never asks for a
- * restore id and never reports NO_RESTORE.
- *
- * On resume, a create ctx request that firmware fails with a restore id is
- * retried once from scratch, as in row 3. The create already cleared the
- * restore id, so it is not used again. A create that fails before it sends
- * the request keeps the id and is not retried. Any other failed create is
- * handled the same way on every row. aie4_hwctx_resume_all() stops at that
- * ctx and returns the error, so some ctx are created and some are not. The
- * resume callback, aie4_vf_resume() or aie4_classic_resume(), then destroys
- * every ctx as AIE4_HWCTX_ERROR, drains their jobs so user space gets its
- * commands back, stops the hardware and fails the resume. A failed reset does
- * the same.
- */
 void aie4_hwctx_destroy(struct amdxdna_hwctx *hwctx, enum aie4_hwctx_flags flags)
 {
 	struct amdxdna_client *client = hwctx->client;
 	struct amdxdna_hwctx_priv *priv = hwctx->priv;
 	struct amdxdna_dev *xdna = client->xdna;
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
-	bool graceful = (flags == AIE4_HWCTX_GRACEFUL);
 	struct cert_comp *cert_comp;
-	bool no_restore = false;
 	bool has_reset = false;
-	u16 restore_id = 0;
-	int ret;
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
@@ -587,23 +505,7 @@ void aie4_hwctx_destroy(struct amdxdna_hwctx *hwctx, enum aie4_hwctx_flags flags
 		 */
 		if (flags != AIE4_HWCTX_ERROR)
 			aie4_hwctx_cfg_fw_bufs(hwctx, false);
-		ret = aie4_msg_destroy_context(ndev, priv->hw_ctx_id, graceful);
-		if (ret > 0)
-			restore_id = ret;
-		else if (graceful && !ret)
-			no_restore = true;
-	}
-
-	/* Report the outcome to the caller; see the table above. */
-	priv->restore_id = restore_id;
-	priv->restore_state = no_restore ? AIE4_CTX_RESTORE_LOST :
-					   AIE4_CTX_RESTORE_NONE;
-	if (graceful) {
-		if (no_restore)
-			XDNA_WARN(xdna, "ctx %s state not preserved by graceful destroy",
-				  hwctx->name);
-		XDNA_DBG(xdna, "ctx %s graceful destroy, restore id %u", hwctx->name,
-			 priv->restore_id);
+		aie4_msg_destroy_context(ndev, priv->hw_ctx_id);
 	}
 
 	priv->hw_ctx_id = CTX_INVALID_ID;
@@ -619,12 +521,9 @@ void aie4_hwctx_destroy(struct amdxdna_hwctx *hwctx, enum aie4_hwctx_flags flags
 	aie4_hwctx_partition_put(hwctx, flags != AIE4_HWCTX_DISCONNECT);
 
 	/*
-	 * On a non-reset teardown (NORMAL suspend / fini), quiesce the worker so
-	 * running_job_list is stable for aie4_hwctx_resume_jobs() (suspend) or the
-	 * fini abort loop. The worker observes the disconnect (cert_comp unlinked
-	 * and its waitq woken above), re-parks its in-flight job at the head of
-	 * running_job_list, and returns, so cancel_work_sync() completes rather
-	 * than blocking.
+	 * On a non-reset teardown (NORMAL suspend, after aie4_hwctx_drain() saw
+	 * every job freed), cancel the worker so it does not run on the destroyed
+	 * ctx.
 	 *
 	 * On a reset (ERROR/DISCONNECT, has_reset set) do NOT cancel the worker:
 	 * it must stay live to drain the list (timeout head, abort rest), which
@@ -1546,9 +1445,8 @@ static int submit_one_cmd(struct amdxdna_hwctx *hwctx,
 
 /*
  * Return the head running job without removing it.  The job worker keeps the
- * in-flight job on the list while it waits so that a disconnect (suspend) can
- * just leave it there for resume - no dequeue/requeue - and running_job_list is
- * never transiently empty while a job is in flight.
+ * in-flight job on the list while it waits, so running_job_list is never
+ * transiently empty while a job is in flight.
  */
 static struct amdxdna_sched_job *peek_running_job(struct amdxdna_hwctx *hwctx)
 {
@@ -1757,7 +1655,10 @@ static void job_worker(struct work_struct *work)
 				job_abort(job);
 			}
 		} else {
-			/* suspend/resume */
+			/*
+			 * Disconnected without a reset. Suspend drains the list
+			 * before it destroys the ctx, so nothing is left to reap.
+			 */
 			break;
 		}
 	}
@@ -1804,60 +1705,52 @@ void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx)
 }
 
 /*
- * Abort the jobs a suspend parked, for a ctx whose graceful destroy preserved
- * nothing (AIE4_CTX_RESTORE_LOST).  Firmware never reached a safe point, so the
- * packets still queued cannot be re-driven against the ctx the resume will
- * create.
- *
- * Runs from the suspend, right after the destroy, while the ctx is still
- * disconnected: the next create clears has_reset and republishes the connected
- * sentinel, after which the worker would treat the drain as a live ctx and
- * re-park the jobs instead of aborting them.  Marking the ctx reset is what
- * puts the worker on the drain path; aie4_hwctx_create() clears it again.
- * User-mode submission keeps no driver-side job list, so there is nothing to
- * abort there.
+ * True once every job counted as submitted to @hwctx has been freed. A job is
+ * counted from before its first command is published, and a submitter frozen
+ * or interrupted before that point uncounts it again, so this waits only for
+ * jobs the hardware has or is about to have. It is the same count the MMU
+ * notifier waits on, so a notifier that fires later in suspend or resume finds
+ * nothing to wait for. Runs as a wait_event() condition, so it must not sleep.
  */
-void aie4_hwctx_abort_jobs(struct amdxdna_hwctx *hwctx)
+static bool aie4_hwctx_drained(struct amdxdna_hwctx *hwctx)
 {
-	struct amdxdna_hwctx_priv *priv = hwctx->priv;
+	/* Read completions first, as amdxdna_hwctx_report_state() does. */
+	u64 freed = atomic64_read(&hwctx->job_free_cnt);
 
-	if (!priv->kernel_submit)
-		return;
-
-	XDNA_WARN(hwctx->client->xdna, "ctx %s not restored, aborting parked jobs",
-		  hwctx->name);
-
-	mutex_lock(&priv->io_lock);
-	WRITE_ONCE(priv->has_reset, true);
-	mutex_unlock(&priv->io_lock);
-	wake_up_all(&priv->job_list_wq);
-
-	aie4_hwctx_wait_for_running(hwctx);
+	return atomic64_read(&hwctx->job_submit_cnt) == freed;
 }
 
 /*
- * Resume kernel-mode submission after the ctx was recreated (S3/S4 resume).  Any
- * jobs the worker preserved on suspend are still queued on running_job_list, and
- * the HSA queue (a host-resident BO) kept its packets and write/read indices
- * across suspend.  Ring the doorbell so the fresh firmware ctx re-consumes the
- * un-drained packets, then restart the worker to reap them as they complete.
+ * Wait until @deadline for every job submitted to @hwctx to complete, and
+ * return whether they did. Suspend calls this before destroying the ctx, so
+ * that no job is left on the hardware across the power transition. Firmware
+ * times out a ctx that stops making progress, including a chain left without
+ * its last command, and the reset of the ctx aborts its jobs. That reset takes
+ * dev_lock, so the lock is dropped while waiting; the caller's hwctx_srcu read
+ * lock keeps @hwctx alive. The deadline covers what firmware does not: a long
+ * queue of jobs that keep making progress, a read_index forged by user space,
+ * and a reset that never comes, for example because the management channel is
+ * gone. The caller aborts the jobs of a ctx that did not drain.
  */
-void aie4_hwctx_resume_jobs(struct amdxdna_hwctx *hwctx)
+bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline)
 {
+	struct amdxdna_dev *xdna = hwctx->client->xdna;
 	struct amdxdna_hwctx_priv *priv = hwctx->priv;
+	long timeout;
+	bool drained;
 
-	if (!priv->kernel_submit)
-		return;
+	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
-	mutex_lock(&priv->io_lock);
-	if (list_empty(&priv->running_job_list)) {
-		mutex_unlock(&priv->io_lock);
-		return;
-	}
-	aie4_doorbell_ring(hwctx);
-	mutex_unlock(&priv->io_lock);
+	if (!priv->kernel_submit || aie4_hwctx_drained(hwctx))
+		return true;
 
-	queue_work(priv->job_work_q, &priv->job_work);
+	timeout = max_t(long, (long)(deadline - jiffies), 0);
+	mutex_unlock(&xdna->dev_lock);
+	drained = wait_event_timeout(hwctx->job_free_wq, aie4_hwctx_drained(hwctx),
+				     timeout) > 0;
+	mutex_lock(&xdna->dev_lock);
+
+	return drained;
 }
 
 /*

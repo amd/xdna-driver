@@ -713,20 +713,26 @@ void aie4_hwctx_suspend_all(struct amdxdna_dev_hdl *ndev, int clean_jobs)
 	struct amdxdna_client *client;
 	struct amdxdna_hwctx *hwctx;
 	unsigned long hwctx_id;
+	unsigned long deadline;
 	int idx;
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
+	/* One deadline for all contexts, so suspend waits at most this long. */
+	deadline = jiffies + msecs_to_jiffies(AIE4_SUSPEND_DRAIN_TIMEOUT_MS);
 	amdxdna_for_each_client(xdna, client) {
 		idx = srcu_read_lock(&client->hwctx_srcu);
 		amdxdna_for_each_hwctx(client, hwctx_id, hwctx) {
-			/* clean up workers and drain running jobs */
-			if (clean_jobs) {
-				aie4_hwctx_destroy(hwctx, AIE4_HWCTX_ERROR);
-				aie4_hwctx_wait_for_running(hwctx);
-			} else {
+			/* Let the submitted jobs complete, then abort what is left. */
+			if (!clean_jobs && aie4_hwctx_drain(hwctx, deadline)) {
 				aie4_hwctx_destroy(hwctx, AIE4_HWCTX_NORMAL);
+				continue;
 			}
+			if (!clean_jobs)
+				XDNA_WARN(xdna, "ctx %s did not drain, aborting its jobs",
+					  hwctx->name);
+			aie4_hwctx_destroy(hwctx, AIE4_HWCTX_ERROR);
+			aie4_hwctx_wait_for_running(hwctx);
 		}
 		srcu_read_unlock(&client->hwctx_srcu, idx);
 	}
@@ -750,7 +756,6 @@ int aie4_hwctx_resume_all(struct amdxdna_dev_hdl *ndev)
 			ret = aie4_hwctx_create(hwctx);
 			if (ret)
 				goto error;
-			aie4_hwctx_resume_jobs(hwctx);
 		}
 		srcu_read_unlock(&client->hwctx_srcu, idx);
 	}
@@ -807,7 +812,6 @@ int aie4_hwctx_reconnect_all(struct amdxdna_dev_hdl *ndev)
 				return ret;
 			}
 
-			aie4_hwctx_resume_jobs(hwctx);
 			XDNA_INFO(xdna, "resumed hwctx_id %u", hwctx->priv->hw_ctx_id);
 		}
 		srcu_read_unlock(&client->hwctx_srcu, idx);
