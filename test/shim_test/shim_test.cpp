@@ -1822,7 +1822,7 @@ std::vector<test_case> test_list {
   test_case{ "CERT log: max num_ucs", {},
     TEST_POSITIVE, {npu3, npu3vf, npu12}, {}, TEST_certlog_multi_uc, {}
   },
-  test_case{ "CERT log: num_ucs > AIE4_MAX_NUM_CERTS rejected", {},
+  test_case{ "CERT log: num_ucs above the device max rejected", {},
     TEST_POSITIVE, {npu3, npu3vf, npu12}, {}, TEST_certlog_num_ucs_overflow, {}
   },
   test_case{ "CERT log: out-of-range uc index rejected", {},

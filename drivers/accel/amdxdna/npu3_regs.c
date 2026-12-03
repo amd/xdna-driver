@@ -182,6 +182,7 @@ const struct amdxdna_dev_info dev_npu3_pf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_pf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -196,6 +197,7 @@ const struct amdxdna_dev_info dev_npu3_vf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_vf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -211,6 +213,7 @@ const struct amdxdna_dev_info dev_npu3_classic_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_classic_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -226,6 +229,7 @@ const struct amdxdna_dev_info dev_npu9_pf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_pf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -240,6 +244,7 @@ const struct amdxdna_dev_info dev_npu9_vf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_vf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -255,6 +260,7 @@ const struct amdxdna_dev_info dev_npu9_classic_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_classic_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -270,6 +276,7 @@ const struct amdxdna_dev_info dev_npu10_pf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_pf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -284,6 +291,7 @@ const struct amdxdna_dev_info dev_npu10_vf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_vf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -299,6 +307,7 @@ const struct amdxdna_dev_info dev_npu10_classic_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_classic_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -314,6 +323,7 @@ const struct amdxdna_dev_info dev_npu11_pf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_pf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
@@ -328,6 +338,7 @@ const struct amdxdna_dev_info dev_npu11_vf_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_vf_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 };
 
@@ -343,6 +354,7 @@ const struct amdxdna_dev_info dev_npu11_classic_info = {
 	.fw_feature_tbl		= npu3_fw_feature_table,
 	.cert_feature_tbl	= npu3_cert_feature_table,
 	.ops			= &aie4_classic_ops,
+	.max_fw_buf_ucs		= AIE4_CERT_LOG_LEGACY_NUM,
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };

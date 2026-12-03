@@ -2148,7 +2148,7 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 		goto put_obj;
 	}
 
-	if (!meta->num_ucs || meta->num_ucs > AIE4_MAX_NUM_CERTS ||
+	if (!meta->num_ucs || meta->num_ucs > xdna->dev_info->max_fw_buf_ucs ||
 	    size < struct_size(meta, uc_info, meta->num_ucs)) {
 		XDNA_ERR(xdna, "Invalid num_ucs %u for size %u", meta->num_ucs, size);
 		ret = -EINVAL;
@@ -2190,7 +2190,7 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 		u32 index = meta->uc_info[i].index;
 		u32 next_size;
 
-		if (index >= AIE4_MAX_NUM_CERTS) {
+		if (index >= xdna->dev_info->max_fw_buf_ucs) {
 			XDNA_ERR(xdna, "Invalid uc index %u", index);
 			ret = -EINVAL;
 			goto put_obj;

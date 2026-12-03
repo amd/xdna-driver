@@ -518,6 +518,25 @@ int aie4_force_preemption(struct amdxdna_dev_hdl *ndev, bool enable)
 	return ret;
 }
 
+/* The CONFIGURE_HW_CONTEXT frame size before info[] was widened. */
+static_assert(offsetof(struct aie4_msg_configure_hw_context_req, cert_logging.info) +
+	      AIE4_CERT_LOG_LEGACY_NUM *
+	      sizeof(struct aie4_msg_context_config_cert_logging_info) == 84,
+	      "CONFIGURE_HW_CONTEXT minimum frame size changed");
+
+/*
+ * Size of a CONFIGURE_HW_CONTEXT frame carrying @num cert_logging.info[]
+ * entries. It is never smaller than AIE4_CERT_LOG_LEGACY_NUM entries, so parts
+ * that stay within that send the frame they always did. sizeof(req) is no
+ * longer that size.
+ */
+static size_t aie4_cfg_hw_ctx_msg_size(u32 num)
+{
+	return offsetof(struct aie4_msg_configure_hw_context_req, cert_logging.info) +
+	       max_t(u32, num, AIE4_CERT_LOG_LEGACY_NUM) *
+	       sizeof(struct aie4_msg_context_config_cert_logging_info);
+}
+
 int aie4_configure_hw_context_cert_log(struct amdxdna_dev_hdl *ndev,
 				       u32 hw_context_id, u32 property,
 				       const struct aie4_msg_context_config_cert_logging *cl)
@@ -529,6 +548,7 @@ int aie4_configure_hw_context_cert_log(struct amdxdna_dev_hdl *ndev,
 	req.hw_context_id = hw_context_id;
 	req.property = property;
 	req.cert_logging = *cl;
+	msg.send_size = aie4_cfg_hw_ctx_msg_size(FIELD_GET(AIE4_MSG_CERT_LOG_NUM, cl->num));
 
 	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
 	if (ret)
@@ -561,6 +581,7 @@ void aie4_configure_hw_context_dpm(struct amdxdna_dev_hdl *ndev, u32 hw_context_
 	req.dpm.fps = qos->fps;
 	req.dpm.data_movement = 0; /* not supported yet; always zero */
 	req.dpm.latency_in_us = qos->latency;
+	msg.send_size = aie4_cfg_hw_ctx_msg_size(0);
 
 	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
 	if (ret) {
