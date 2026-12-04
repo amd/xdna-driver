@@ -70,11 +70,14 @@ struct mailbox_channel {
 	void				*async_handle;
 	xdna_mailbox_async_cb_t		async_cb;
 
-	/* Pre-allocated message buffer pool */
+	/*
+	 * Pre-allocated message buffer pool. Senders are serialized by the
+	 * channel owner's lock (see xdna_mailbox_send_msg()), which covers
+	 * next_slot, claiming a slot and x2i_tail.
+	 */
 	void				*msg_buf;
 	u32				msg_buf_num;
 	u32				next_slot; /* next slot index to try for allocation */
-	struct mutex			lock;
 };
 
 #define MSG_BODY_SZ		GENMASK(10, 0)
@@ -548,12 +551,9 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mb_chann,
 		return -EPIPE;
 	}
 
-	mutex_lock(&mb_chann->lock);
 	mb_msg = mailbox_get_msg_buf(mb_chann, pkg_size);
-	if (!mb_msg) {
-		mutex_unlock(&mb_chann->lock);
+	if (!mb_msg)
 		return -ENOBUFS;
-	}
 
 	mb_msg->handle = msg->handle;
 	mb_msg->notify_cb = msg->notify_cb;
@@ -577,10 +577,7 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mb_chann,
 	if (ret) {
 		MB_DBG(mb_chann, "Error in mailbox send msg, ret %d", ret);
 		mb_msg->busy = false;
-		mutex_unlock(&mb_chann->lock);
-		return ret;
 	}
-	mutex_unlock(&mb_chann->lock);
 
 	return ret;
 }
@@ -600,7 +597,6 @@ struct mailbox_channel *xdna_mailbox_alloc_channel(struct mailbox *mb)
 		goto free_chann;
 	}
 	mb_chann->mb = mb;
-	mutex_init(&mb_chann->lock);
 
 	return mb_chann;
 
@@ -626,7 +622,6 @@ void xdna_mailbox_free_channel(struct mailbox_channel *mb_chann)
 
 	kfree(mb_chann->msg_buf);
 	destroy_workqueue(mb_chann->work_q);
-	mutex_destroy(&mb_chann->lock);
 	kfree(mb_chann);
 }
 

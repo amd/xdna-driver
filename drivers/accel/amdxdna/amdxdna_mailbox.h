@@ -165,6 +165,31 @@ void xdna_mailbox_drain_channel(struct mailbox_channel *mailbox_chann);
 bool xdna_mailbox_channel_alive(struct mailbox_channel *mb_chann);
 
 /*
+ * Rules for mailbox senders:
+ *
+ * 1. The management channel is serialized by aie_device::mgmt_chann_lock,
+ *    held across each send and, for aie_send_mgmt_msg_wait(), the wait for its
+ *    response.
+ * 2. A context channel is serialized by its context's io_lock.
+ * 3. On a transport that supports PASID, sending and receiving a message must
+ *    not do a memory allocation. With PASID the device works on process memory
+ *    directly, and the MMU notifier that invalidates that memory waits for the
+ *    jobs using it to complete. Completing a hung job takes context recovery,
+ *    which sends messages, so a sender or the RX worker blocked in an
+ *    allocation that entered reclaim would deadlock against the notifier.
+ *    Response and async callbacks run in the RX worker and must defer any work
+ *    that allocates.
+ *
+ * Only the PCI transport supports PASID today. It sends from the slots
+ * preallocated by xdna_mailbox_start_channel() and has no lock of its own for
+ * senders, relying on 1 and 2. Its receive side does not fully meet rule 3
+ * yet: recording the error of a chained command in amdxdna_cmd_set_error()
+ * may vmap the first sub-command BO from a response callback. The platform
+ * and VE2 transports still allocate when sending and must meet rule 3 before
+ * they support PASID.
+ */
+
+/*
  * xdna_mailbox_send_msg() -- Send a message
  *
  * @mailbox_chann: Mailbox channel handle
