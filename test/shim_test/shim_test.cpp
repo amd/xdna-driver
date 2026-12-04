@@ -77,6 +77,7 @@ void TEST_async_error_aie4_io(device::id_type id, std::shared_ptr<device>& sdev,
 void TEST_tdr_timeout_and_abort(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_tdr_partial_chain_abort(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_tdr_not_yet_published_retried(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
+void TEST_tdr_ctx_error_while_busy(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_async_error_multi(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_instr_invalid_addr_io(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg);
 void TEST_io_latency(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -182,6 +183,19 @@ static void TEST_async_error_io_any(device::id_type id, std::shared_ptr<device>&
     TEST_async_error_aie4_io(id, sdev, arg);
   else
     throw std::runtime_error("async error io test: device is neither NPU4 nor NPU3");
+}
+
+/*
+ * Cause an async error first, so the readers find one without depending on
+ * an earlier case having left an error on the same device.
+ */
+static void TEST_async_error_multi_after_error(device::id_type id, std::shared_ptr<device>& sdev,
+                                               arg_type& arg)
+{
+  arg_type none{};
+
+  TEST_async_error_io_any(id, sdev, none);
+  TEST_async_error_multi(id, sdev, arg);
 }
 
 std::string
@@ -1755,7 +1769,7 @@ std::vector<test_case> test_list {
   //},
   // get async error in multi thread after async error has raised.
   test_case{ "get async error in multithread - HAS ASYNC ERROR", {},
-    TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {}, TEST_async_error_multi, {true}
+    TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {}, TEST_async_error_multi_after_error, {true}
   },
   test_case{ "gemm and debug BO", {},
     TEST_POSITIVE, {npu4, npu3, npu3vf}, {}, TEST_io_gemm, {}
@@ -1885,6 +1899,9 @@ std::vector<test_case> test_list {
   },
   test_case{ "PF stays runtime active while VFs exist", {},
     TEST_POSITIVE, {npu3vf}, {amdxdna}, TEST_pf_awake_with_vfs, {}
+  },
+  test_case{ "io test TDR: context error resets one context while another is busy", {},
+    TEST_POSITIVE, {npu3, npu3vf}, {}, TEST_tdr_ctx_error_while_busy, { 8000 }
   },
 };
 
