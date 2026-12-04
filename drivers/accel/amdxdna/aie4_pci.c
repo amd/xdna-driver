@@ -1019,6 +1019,7 @@ static int aie4m_pcidev_init(struct amdxdna_dev *xdna)
 
 	xa_init_flags(&ndev->cert_comp_xa, XA_FLAGS_ALLOC);
 	mutex_init(&ndev->cert_comp_lock);
+	aie4_async_note_init(ndev);
 
 	/* Enable managed PCI device */
 	ret = pcim_enable_device(pdev);

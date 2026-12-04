@@ -18,6 +18,7 @@
 
 #include "aie.h"
 #include "aie4_msg_priv.h"	/* struct aie4_async_ctx_error */
+#include "amdxdna_ctx.h"	/* MAX_HWCTX_ID */
 #include "amdxdna_error.h"
 #include "amdxdna_mailbox.h"
 
@@ -182,6 +183,13 @@ struct amdxdna_dev_hdl {
 	u32				cert_timeout_ms;
 
 	struct amdxdna_drm_query_firmware_version cert_version;
+
+	/*
+	 * Firmware context ids with a reported context error, set by the mailbox
+	 * RX worker and recovered by ctx_err_work on the async-event workqueue.
+	 */
+	DECLARE_BITMAP(ctx_err_pending, MAX_HWCTX_ID);
+	struct work_struct		ctx_err_work;
 };
 
 struct aie4_msg_context_config_cert_logging;
@@ -284,6 +292,7 @@ extern const struct aie_async_error_desc aie4_async_error_desc;
 int aie4_async_event_register(struct aie_device *aie, dma_addr_t addr, u32 size,
 			      void *handle, int (*cb)(void *, void __iomem *, size_t));
 bool aie4_handle_dev_event(struct aie_device *aie, u32 type, void *vaddr);
+void aie4_async_note_init(struct amdxdna_dev_hdl *ndev);
 int aie4_mgmt_async_event_handler(void *handle, u32 msg_id, u32 opcode,
 				  void __iomem *data, size_t size);
 int aie4_get_array_async_error(struct amdxdna_dev_hdl *ndev,

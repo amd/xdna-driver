@@ -6,13 +6,13 @@
 #include <drm/drm_device.h>
 #include <drm/drm_print.h>
 #include <linux/bitfield.h>
+#include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
-#include <linux/slab.h>
 #include <linux/srcu.h>
 #include <linux/workqueue.h>
 
@@ -348,69 +348,60 @@ static void aie4_async_note_ctx_error_recover(struct aie_device *aie, u32 ctx_id
 	aie4_ctx_reset(aie, ctx_id);
 }
 
-/* Deferred work for an AIE4_MSG_OP_ASYNC_EVENT_NOTE message. */
-struct aie4_async_note_work {
-	struct work_struct	work;
-	struct aie_device	*aie;
-	u32			event_id;
-	u32			ctx_id;
-	u32			async_event_type;
-};
-
-static void aie4_async_note_worker(struct work_struct *work)
+/* Recover every firmware context whose bit is set in ctx_err_pending. */
+static void aie4_ctx_error_worker(struct work_struct *work)
 {
-	struct aie4_async_note_work *ev =
-		container_of(work, struct aie4_async_note_work, work);
-	struct amdxdna_dev *xdna = ev->aie->xdna;
-	struct aie_device *aie = ev->aie;
+	struct amdxdna_dev_hdl *ndev =
+		container_of(work, struct amdxdna_dev_hdl, ctx_err_work);
+	unsigned int ctx_id;
 
-	switch (ev->event_id) {
-	case AIE4_ASYNC_NOTE_CONTEXT_ERROR:
-		XDNA_ERR(xdna, "async notification %s, ctx_id=%u",
-			 aie4_async_note_str(ev->event_id), ev->ctx_id);
-		aie4_async_note_ctx_error_recover(aie, ev->ctx_id);
-		break;
-	case AIE4_ASYNC_NOTE_DEBUG_MODE_ACTIVATED:
-		/*
-		 * Firmware armed with ARM_ON_ERROR reports that it has entered
-		 * debug mode. A coredump is only meaningful once this arrives.
-		 */
-		XDNA_INFO(xdna, "async notification %s, ctx_id=%u",
-			  aie4_async_note_str(ev->event_id), ev->ctx_id);
-		break;
-	case AIE4_ASYNC_NOTE_REPORT_DROPPED:
-		XDNA_ERR(xdna,
-			 "async notification %s: no async buffer for event type %u, ctx_id=%u",
-			 aie4_async_note_str(ev->event_id), ev->async_event_type,
-			 ev->ctx_id);
-		/*
-		 * Firmware reports a context timeout or uC critical error in a
-		 * report buffer. With none free it sends only this note, so
-		 * recover the context here as the report path would. A VF
-		 * registers no buffers, so on a VF these errors always arrive
-		 * this way.
-		 */
-		if (ev->async_event_type == AIE4_ASYNC_EVENT_TYPE_CTX_ERROR)
-			aie4_async_note_ctx_error_recover(aie, ev->ctx_id);
-		break;
-	case AIE4_ASYNC_NOTE_POWER_ERROR:
-		XDNA_ERR(xdna, "async notification %s: unrecoverable power sequencing error",
-			 aie4_async_note_str(ev->event_id));
-		break;
-	default:
-		XDNA_DBG(xdna, "async notification %s (id=%u, ctx_id=%u) ignored",
-			 aie4_async_note_str(ev->event_id), ev->event_id, ev->ctx_id);
-		break;
+	/*
+	 * Clear the bit before recovering, so an error reported while the
+	 * recovery runs queues another one rather than being lost.
+	 */
+	for_each_set_bit(ctx_id, ndev->ctx_err_pending, MAX_HWCTX_ID) {
+		if (test_and_clear_bit(ctx_id, ndev->ctx_err_pending))
+			aie4_async_note_ctx_error_recover(&ndev->aie, ctx_id);
+	}
+}
+
+/*
+ * Queue the recovery of a firmware context that reported an error. Called from
+ * the mailbox RX worker, so it must not do a memory allocation: one that enters
+ * reclaim may invoke the MMU notifier, which waits for the context's hung job,
+ * and only the recovery queued here completes that job. The request is a bit
+ * per context id instead, and reports for a context already pending collapse
+ * into one recovery.
+ */
+static void aie4_queue_ctx_error_recover(struct amdxdna_dev_hdl *ndev, u32 ctx_id)
+{
+	struct amdxdna_dev *xdna = ndev->aie.xdna;
+
+	if (ctx_id >= MAX_HWCTX_ID) {
+		XDNA_WARN(xdna, "Invalid ctx_id %u in async notification", ctx_id);
+		return;
 	}
 
-	kfree(ev);
+	set_bit(ctx_id, ndev->ctx_err_pending);
+	if (!amdxdna_async_events_queue_work(&ndev->aie, &ndev->ctx_err_work)) {
+		clear_bit(ctx_id, ndev->ctx_err_pending);
+		XDNA_WARN(xdna, "Async workqueue not ready, dropping recovery of ctx_id %u",
+			  ctx_id);
+	}
+}
+
+void aie4_async_note_init(struct amdxdna_dev_hdl *ndev)
+{
+	INIT_WORK(&ndev->ctx_err_work, aie4_ctx_error_worker);
 }
 
 /*
  * Channel async callback for firmware-initiated messages. Runs in the mailbox
- * RX worker, so it must not block and defers the real work, except for a DPT
- * watermark note: amdxdna_dpt_chan_notify() does not sleep, and forwarding it
- * inline keeps it from waiting behind context-error recovery. Returns -ENOMSG
+ * RX worker, which also delivers every management response, so it must neither
+ * block nor do a memory allocation. It logs each note here and defers only
+ * context-error recovery, through aie4_queue_ctx_error_recover(). A DPT
+ * watermark note is forwarded inline: amdxdna_dpt_chan_notify() does not sleep,
+ * and this keeps it from waiting behind context-error recovery. Returns -ENOMSG
  * for any ID other than AIE4_ASYNC_MSG_ID, and 0 otherwise so a notification
  * can never wedge the channel.
  */
@@ -420,11 +411,10 @@ int aie4_mgmt_async_event_handler(void *handle, u32 msg_id, u32 opcode,
 	struct aie4_msg_async_note __iomem *msg = data;
 	struct amdxdna_dev_hdl *ndev = handle;
 	struct aie_device *aie = &ndev->aie;
-	struct aie4_async_note_work *ev;
 	struct amdxdna_dev *xdna;
-	u32 async_event_type = 0;
-	u32 ctx_id = 0;
+	u32 async_event_type;
 	u32 event_id;
+	u32 ctx_id;
 
 	xdna = aie->xdna;
 
@@ -451,33 +441,46 @@ int aie4_mgmt_async_event_handler(void *handle, u32 msg_id, u32 opcode,
 		XDNA_DBG(xdna, "async notification %s", aie4_async_note_str(event_id));
 		amdxdna_dpt_chan_notify(&xdna->fw_trace);
 		return 0;
+	case AIE4_ASYNC_NOTE_CONTEXT_ERROR:
+		ctx_id = readl(&msg->context_error.ctx_id);
+		XDNA_ERR(xdna, "async notification %s, ctx_id=%u",
+			 aie4_async_note_str(event_id), ctx_id);
+		aie4_queue_ctx_error_recover(ndev, ctx_id);
+		break;
+	case AIE4_ASYNC_NOTE_DEBUG_MODE_ACTIVATED:
+		/*
+		 * Firmware armed with ARM_ON_ERROR reports that it has entered
+		 * debug mode. A coredump is only meaningful once this arrives.
+		 */
+		ctx_id = readl(&msg->context_error.ctx_id);
+		XDNA_INFO(xdna, "async notification %s, ctx_id=%u",
+			  aie4_async_note_str(event_id), ctx_id);
+		break;
 	case AIE4_ASYNC_NOTE_REPORT_DROPPED:
 		async_event_type = readl(&msg->report_dropped.async_event_type);
 		ctx_id = readl(&msg->report_dropped.ctx_id);
+		XDNA_ERR(xdna,
+			 "async notification %s: no async buffer for event type %u, ctx_id=%u",
+			 aie4_async_note_str(event_id), async_event_type, ctx_id);
+		/*
+		 * Firmware reports a context timeout or uC critical error in a
+		 * report buffer. With none free it sends only this note, so
+		 * recover the context here as the report path would. A VF
+		 * registers no buffers, so on a VF these errors always arrive
+		 * this way.
+		 */
+		if (async_event_type == AIE4_ASYNC_EVENT_TYPE_CTX_ERROR)
+			aie4_queue_ctx_error_recover(ndev, ctx_id);
 		break;
-	case AIE4_ASYNC_NOTE_DEBUG_MODE_ACTIVATED:
-	case AIE4_ASYNC_NOTE_CONTEXT_ERROR:
-		ctx_id = readl(&msg->context_error.ctx_id);
+	case AIE4_ASYNC_NOTE_POWER_ERROR:
+		XDNA_ERR(xdna, "async notification %s: unrecoverable power sequencing error",
+			 aie4_async_note_str(event_id));
 		break;
 	default:
 		/* The remaining events leave the union at its reserved fill. */
+		XDNA_DBG(xdna, "async notification %s (id=%u) ignored",
+			 aie4_async_note_str(event_id), event_id);
 		break;
-	}
-
-	ev = kzalloc_obj(*ev);
-	if (!ev)
-		return 0;
-
-	ev->aie = aie;
-	ev->event_id = event_id;
-	ev->ctx_id = ctx_id;
-	ev->async_event_type = async_event_type;
-	INIT_WORK(&ev->work, aie4_async_note_worker);
-
-	if (!amdxdna_async_events_queue_work(aie, &ev->work)) {
-		XDNA_WARN(xdna, "Async workqueue not ready, dropping async notification %u",
-			  event_id);
-		kfree(ev);
 	}
 
 	return 0;

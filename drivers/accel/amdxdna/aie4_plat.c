@@ -196,6 +196,7 @@ static int aie4_plat_init(struct amdxdna_dev *xdna)
 	/* Per-cert completion routing state, mirroring the PCI aie4m_pcidev_init(). */
 	xa_init_flags(&ndev->cert_comp_xa, XA_FLAGS_ALLOC);
 	mutex_init(&ndev->cert_comp_lock);
+	aie4_async_note_init(ndev);
 
 	/*
 	 * Kernel-mode submission: the driver fills the HSA queue and rings the

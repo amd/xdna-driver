@@ -352,6 +352,17 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx)
 		 resp.job_complete_msix_idx, resp.hw_context_id,
 		 resp.doorbell_offset);
 
+	/*
+	 * Driver state indexed by firmware context id (ctx_err_pending, the
+	 * telemetry map) is sized by MAX_HWCTX_ID.
+	 */
+	if (resp.hw_context_id >= MAX_HWCTX_ID) {
+		XDNA_ERR(xdna, "firmware ctx id %u out of range", resp.hw_context_id);
+		aie4_msg_destroy_context(ndev, resp.hw_context_id);
+		ret = -EINVAL;
+		goto err_partition;
+	}
+
 	/* Send per-context DPM QoS parameters to firmware before publishing the ctx. */
 	aie4_configure_hw_context_dpm(ndev, resp.hw_context_id, &hwctx->qos);
 
