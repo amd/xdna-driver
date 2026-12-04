@@ -378,16 +378,20 @@ static u32 amdxdna_async_event_take_report(struct amdxdna_async_event *e)
 static void amdxdna_async_event_rearm(struct amdxdna_async_event *e)
 {
 	struct amdxdna_dev *xdna = e->aie->xdna;
+	int ret;
 
 	mutex_lock(&xdna->dev_lock);
 	/*
 	 * Do not re-arm an unarmed pool. The unarm path clears armed under
-	 * dev_lock before it drains this worker, so the worker never sends on a
-	 * stopped channel. A timed-out management message destroys the channel
-	 * under dev_lock while the pool stays armed, so check for that too.
+	 * dev_lock before it drains this worker. A timed-out management message
+	 * destroys the channel while the pool stays armed, and the send then
+	 * fails with -ENODEV, which is not worth a warning.
 	 */
-	if (e->events->armed && e->aie->mgmt_chann && amdxdna_async_event_send(e))
-		XDNA_WARN(xdna, "Unable to register async event");
+	if (e->events->armed) {
+		ret = amdxdna_async_event_send(e);
+		if (ret && ret != -ENODEV)
+			XDNA_WARN(xdna, "Unable to register async event");
+	}
 	mutex_unlock(&xdna->dev_lock);
 }
 

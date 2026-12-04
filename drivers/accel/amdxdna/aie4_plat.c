@@ -138,6 +138,7 @@ void aie4_transport_debugfs_init(struct amdxdna_dev *xdna)
 static int aie4_mailbox_init(struct amdxdna_dev_hdl *ndev)
 {
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
+	struct mailbox_channel *chann;
 	int ret;
 
 	ndev->mbox = xdnam_mailbox_create(&xdna->ddev, NULL);
@@ -148,32 +149,28 @@ static int aie4_mailbox_init(struct amdxdna_dev_hdl *ndev)
 		return ret;
 	}
 
-	ndev->aie.mgmt_chann = xdna_mailbox_alloc_channel(ndev->mbox);
-	if (!ndev->aie.mgmt_chann) {
+	chann = xdna_mailbox_alloc_channel(ndev->mbox);
+	if (!chann) {
 		XDNA_ERR(xdna, "failed to alloc mailbox channel");
 		return -ENODEV;
 	}
 
 	/* Firmware-initiated (async) messages arrive with mailbox id 0. */
-	xdna_mailbox_set_async_cb(ndev->aie.mgmt_chann, ndev,
-				  aie4_mgmt_async_event_handler);
+	xdna_mailbox_set_async_cb(chann, ndev, aie4_mgmt_async_event_handler);
 
-	ret = xdna_mailbox_start_channel(ndev->aie.mgmt_chann, NULL, NULL, 0, 0, 0);
+	ret = xdna_mailbox_start_channel(chann, NULL, NULL, 0, 0, 0);
 	if (ret) {
-		xdna_mailbox_free_channel(ndev->aie.mgmt_chann);
-		ndev->aie.mgmt_chann = NULL;
+		xdna_mailbox_free_channel(chann);
+		return ret;
 	}
-	return ret;
+
+	aie_set_mgmt_chann(&ndev->aie, chann);
+	return 0;
 }
 
 static void aie4_mailbox_fini(struct amdxdna_dev_hdl *ndev)
 {
-	if (!ndev->aie.mgmt_chann)
-		return;
-
-	xdna_mailbox_stop_channel(ndev->aie.mgmt_chann);
-	xdna_mailbox_free_channel(ndev->aie.mgmt_chann);
-	ndev->aie.mgmt_chann = NULL;
+	aie_destroy_mgmt_chann(&ndev->aie);
 }
 
 static int aie4_plat_init(struct amdxdna_dev *xdna)

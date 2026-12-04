@@ -176,7 +176,7 @@ static void aie4_mailbox_fini(struct amdxdna_dev_hdl *ndev)
 {
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
 
-	aie_destroy_chann(&ndev->aie, &ndev->aie.mgmt_chann);
+	aie_destroy_mgmt_chann(&ndev->aie);
 	drmm_kfree(&xdna->ddev, ndev->mbox);
 	ndev->mbox = NULL;
 }
@@ -290,6 +290,7 @@ static int aie4_mailbox_start(struct amdxdna_dev *xdna,
 	const struct amdxdna_dev_priv *npriv = xdna->dev_info->dev_priv;
 	struct xdna_mailbox_chann_res *i2x;
 	struct xdna_mailbox_chann_res *x2i;
+	struct mailbox_channel *chann;
 	int mgmt_mb_irq;
 	int ret;
 
@@ -323,15 +324,14 @@ static int aie4_mailbox_start(struct amdxdna_dev *xdna,
 		return -ENODEV;
 	}
 
-	ndev->aie.mgmt_chann = xdna_mailbox_alloc_channel(ndev->mbox);
-	if (!ndev->aie.mgmt_chann) {
+	chann = xdna_mailbox_alloc_channel(ndev->mbox);
+	if (!chann) {
 		XDNA_ERR(xdna, "failed to alloc mailbox channel");
 		return -ENODEV;
 	}
 
 	/* Firmware-initiated messages arrive with mailbox id 0. */
-	xdna_mailbox_set_async_cb(ndev->aie.mgmt_chann, ndev,
-				  aie4_mgmt_async_event_handler);
+	xdna_mailbox_set_async_cb(chann, ndev, aie4_mgmt_async_event_handler);
 
 	mgmt_mb_irq = pci_irq_vector(pdev, ndev->aie.mgmt_chan_idx);
 	if (mgmt_mb_irq < 0) {
@@ -344,7 +344,7 @@ static int aie4_mailbox_start(struct amdxdna_dev *xdna,
 	 * At any given time, at most AMDXDNA_MAX_ASYNC_EVENT_BUFS async event
 	 * messages plus 1 other management command can be unresponded.
 	 */
-	ret = xdna_mailbox_start_channel(ndev->aie.mgmt_chann,
+	ret = xdna_mailbox_start_channel(chann,
 					 &ndev->aie.mgmt_x2i,
 					 &ndev->aie.mgmt_i2x,
 					 NO_IOHUB,
@@ -356,12 +356,12 @@ static int aie4_mailbox_start(struct amdxdna_dev *xdna,
 		goto free_channel;
 	}
 
+	aie_set_mgmt_chann(&ndev->aie, chann);
 	XDNA_DBG(xdna, "Mailbox management channel created");
 	return 0;
 
 free_channel:
-	xdna_mailbox_free_channel(ndev->aie.mgmt_chann);
-	ndev->aie.mgmt_chann = NULL;
+	xdna_mailbox_free_channel(chann);
 	return ret;
 }
 
@@ -425,7 +425,7 @@ static int aie4_pci_config_fw(struct amdxdna_dev_hdl *ndev)
  */
 static void aie4_restart_unwind_suspend(struct amdxdna_dev_hdl *ndev)
 {
-	if (ndev->aie.mgmt_chann)
+	if (aie_mgmt_chann_alive(&ndev->aie))
 		aie4_suspend_fw(ndev);
 }
 

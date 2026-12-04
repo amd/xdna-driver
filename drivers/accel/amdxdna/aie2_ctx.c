@@ -257,7 +257,7 @@ static int aie2_hwctx_resume_cb(struct amdxdna_hwctx *hwctx, void *arg)
 	struct amdxdna_dev *xdna = hwctx->client->xdna;
 	int ret;
 
-	if (!aie2_mgmt_alive(xdna->dev_handle))
+	if (!aie_mgmt_chann_alive(&xdna->dev_handle->aie))
 		return -ENODEV;
 
 	/*

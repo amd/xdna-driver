@@ -334,7 +334,7 @@ static void aie2_hw_stop(struct amdxdna_dev *xdna)
 
 	aie2_runtime_cfg(ndev, AIE2_RT_CFG_CLK_GATING, NULL);
 	aie2_mgmt_fw_fini(ndev);
-	aie_destroy_chann(&ndev->aie, &ndev->aie.mgmt_chann);
+	aie_destroy_mgmt_chann(&ndev->aie);
 	drmm_kfree(&xdna->ddev, ndev->mbox);
 	ndev->mbox = NULL;
 	aie_psp_stop(ndev->aie.psp_hdl);
@@ -355,6 +355,7 @@ static int aie2_hw_start(struct amdxdna_dev *xdna)
 	struct pci_dev *pdev = to_pci_dev(xdna->ddev.dev);
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
 	struct xdna_mailbox_res mbox_res;
+	struct mailbox_channel *chann;
 	u32 xdna_mailbox_intr_reg;
 	int mgmt_mb_irq, ret;
 
@@ -382,15 +383,15 @@ static int aie2_hw_start(struct amdxdna_dev *xdna)
 		goto disable_dev;
 	}
 
-	ndev->aie.mgmt_chann = xdna_mailbox_alloc_channel(ndev->mbox);
-	if (!ndev->aie.mgmt_chann) {
+	chann = xdna_mailbox_alloc_channel(ndev->mbox);
+	if (!chann) {
 		XDNA_ERR(xdna, "failed to alloc channel");
 		ret = -ENODEV;
 		goto disable_dev;
 	}
 
 	/* Firmware-initiated message IDs start at AIE2_ASYNC_MSG_START_ID. */
-	xdna_mailbox_set_async_cb(ndev->aie.mgmt_chann, ndev, aie2_mgmt_async_event_handler);
+	xdna_mailbox_set_async_cb(chann, ndev, aie2_mgmt_async_event_handler);
 
 	ret = aie_smu_init(ndev->aie.smu_hdl);
 	if (ret) {
@@ -422,7 +423,7 @@ static int aie2_hw_start(struct amdxdna_dev *xdna)
 	 * At any given time, at most AMDXDNA_MAX_ASYNC_EVENT_BUFS async event
 	 * messages plus 1 other management command can be unresponded.
 	 */
-	ret = xdna_mailbox_start_channel(ndev->aie.mgmt_chann,
+	ret = xdna_mailbox_start_channel(chann,
 					 &ndev->aie.mgmt_x2i,
 					 &ndev->aie.mgmt_i2x,
 					 xdna_mailbox_intr_reg,
@@ -433,6 +434,10 @@ static int aie2_hw_start(struct amdxdna_dev *xdna)
 		ret = -EINVAL;
 		goto stop_psp;
 	}
+
+	/* From here aie_destroy_mgmt_chann() stops and frees the channel. */
+	aie_set_mgmt_chann(&ndev->aie, chann);
+	chann = NULL;
 
 	ret = aie2_mgmt_fw_init(ndev);
 	if (ret) {
@@ -464,7 +469,7 @@ static int aie2_hw_start(struct amdxdna_dev *xdna)
 
 stop_fw:
 	aie2_suspend_fw(ndev);
-	xdna_mailbox_stop_channel(ndev->aie.mgmt_chann);
+	aie_destroy_mgmt_chann(&ndev->aie);
 	/* Unarm a partially-armed async pool now that the channel is stopped. */
 	amdxdna_async_events_fini(&ndev->aie);
 stop_psp:
@@ -472,8 +477,8 @@ stop_psp:
 fini_smu:
 	aie2_smu_fini(ndev);
 free_channel:
-	xdna_mailbox_free_channel(ndev->aie.mgmt_chann);
-	ndev->aie.mgmt_chann = NULL;
+	/* NULL once published, as aie_destroy_mgmt_chann() has freed it. */
+	xdna_mailbox_free_channel(chann);
 disable_dev:
 	pci_disable_device(pdev);
 
@@ -492,21 +497,6 @@ static int aie2_hw_suspend(struct amdxdna_dev *xdna)
 	return 0;
 }
 
-/*
- * A management message that times out destroys the channel, and the mailbox
- * gives up on a channel it cannot read. Either way firmware can no longer be
- * reached until the hardware is started again.
- */
-bool aie2_mgmt_alive(struct amdxdna_dev_hdl *ndev)
-{
-	struct amdxdna_dev *xdna = ndev->aie.xdna;
-
-	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
-
-	return ndev->aie.mgmt_chann &&
-	       xdna_mailbox_channel_alive(ndev->aie.mgmt_chann);
-}
-
 static int aie2_hw_resume(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_client *client;
@@ -523,7 +513,7 @@ static int aie2_hw_resume(struct amdxdna_dev *xdna)
 			break;
 	}
 
-	if (!aie2_mgmt_alive(xdna->dev_handle)) {
+	if (!aie_mgmt_chann_alive(&xdna->dev_handle->aie)) {
 		/*
 		 * Runtime PM treats a device whose resume failed as suspended
 		 * and does not suspend it again, so stop the hardware here.
@@ -607,6 +597,10 @@ static int aie2_init(struct amdxdna_dev *xdna)
 
 	ndev->priv = xdna->dev_info->dev_priv;
 	ndev->aie.xdna = xdna;
+
+	ret = drmm_mutex_init(&xdna->ddev, &ndev->aie.mgmt_chann_lock);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(npu_fw); i++) {
 		fw_full_path = kasprintf(GFP_KERNEL, "%s%s", ndev->priv->fw_path, npu_fw[i]);
