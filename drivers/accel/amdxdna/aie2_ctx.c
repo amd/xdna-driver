@@ -173,8 +173,11 @@ int aie2_hwctx_restart(struct amdxdna_dev *xdna, struct amdxdna_hwctx *hwctx)
 		}
 	}
 
+	/* Messages on the context channel are sent under io_lock. */
+	mutex_lock(&hwctx->priv->io_lock);
 	ret = aie2_config_cu(hwctx, NULL);
 	if (ret) {
+		mutex_unlock(&hwctx->priv->io_lock);
 		XDNA_ERR(xdna, "Config cu failed, ret %d", ret);
 		goto destroy;
 	}
@@ -187,6 +190,7 @@ int aie2_hwctx_restart(struct amdxdna_dev *xdna, struct amdxdna_hwctx *hwctx)
 	 * own context.
 	 */
 	aie2_hwctx_resume_debug_bo(hwctx);
+	mutex_unlock(&hwctx->priv->io_lock);
 	goto out;
 
 destroy:
@@ -1031,7 +1035,9 @@ static int aie2_hwctx_cu_config(struct amdxdna_hwctx *hwctx, void *buf, u32 size
 	if (ret)
 		goto put_cu_bos;
 
+	mutex_lock(&hwctx->priv->io_lock);
 	ret = aie2_config_cu(hwctx, aie2_config_cu_resp_handler);
+	mutex_unlock(&hwctx->priv->io_lock);
 	if (ret) {
 		XDNA_ERR(xdna, "Config CU to firmware failed, ret %d", ret);
 		goto pm_suspend_put;
