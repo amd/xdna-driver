@@ -600,7 +600,7 @@ int aie2_register_asyn_event_msg(struct amdxdna_dev_hdl *ndev, dma_addr_t addr, 
 	req.buf_size = size;
 
 	XDNA_DBG(ndev->aie.xdna, "Register addr 0x%llx size 0x%x", addr, size);
-	return xdna_mailbox_send_msg(ndev->aie.mgmt_chann, &msg);
+	return aie_send_mgmt_msg(&ndev->aie, &msg);
 }
 
 int aie2_config_cu(struct amdxdna_hwctx *hwctx,

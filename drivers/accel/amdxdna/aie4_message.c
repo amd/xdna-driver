@@ -514,19 +514,12 @@ int aie4_register_asyn_event_msg(struct amdxdna_dev_hdl *ndev, dma_addr_t addr, 
 	/* Management channel buffer in the default domain: no PASID. */
 	req.pasid = 0;
 
-	/*
-	 * Unlike aie_send_mgmt_msg_wait(), this sends directly, so explicitly
-	 * reject a channel torn down by a prior mailbox timeout.
-	 */
-	if (!ndev->aie.mgmt_chann)
-		return -ENODEV;
-
 	XDNA_DBG(ndev->aie.xdna, "Register addr 0x%llx size 0x%x", addr, size);
 	if (!aie4_opcode_allowed(&ndev->aie, msg.opcode)) {
 		XDNA_DBG(ndev->aie.xdna, "opcode 0x%x not allowed", msg.opcode);
 		return -EOPNOTSUPP;
 	}
-	return xdna_mailbox_send_msg(ndev->aie.mgmt_chann, &msg);
+	return aie_send_mgmt_msg(&ndev->aie, &msg);
 }
 
 int aie4_get_aie_coredump(struct amdxdna_hwctx *hwctx,

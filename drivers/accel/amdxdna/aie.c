@@ -38,34 +38,89 @@ void aie_dump_mgmt_chann_debug(struct aie_device *aie)
 	XDNA_DBG(xdna, "fw protocol minor 0x%x", aie->fw_prot_minor);
 }
 
-void aie_destroy_chann(struct aie_device *aie, struct mailbox_channel **chann)
+/* Publish a started management channel. aie_destroy_mgmt_chann() undoes it. */
+void aie_set_mgmt_chann(struct aie_device *aie, struct mailbox_channel *chann)
 {
-	struct amdxdna_dev *xdna = aie->xdna;
+	mutex_lock(&aie->mgmt_chann_lock);
+	aie->mgmt_chann = chann;
+	mutex_unlock(&aie->mgmt_chann_lock);
+}
 
-	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
+/*
+ * Stop and free an unpublished management channel. Stopping drains the RX
+ * worker and completes the messages still in flight, so it runs without
+ * mgmt_chann_lock; no sender can reach the channel once it is unpublished.
+ */
+static void aie_free_mgmt_chann(struct mailbox_channel *chann)
+{
+	xdna_mailbox_stop_channel(chann);
+	xdna_mailbox_free_channel(chann);
+}
 
-	if (!*chann)
-		return;
+void aie_destroy_mgmt_chann(struct aie_device *aie)
+{
+	struct mailbox_channel *chann;
 
-	xdna_mailbox_stop_channel(*chann);
-	xdna_mailbox_free_channel(*chann);
-	*chann = NULL;
+	mutex_lock(&aie->mgmt_chann_lock);
+	chann = aie->mgmt_chann;
+	aie->mgmt_chann = NULL;
+	mutex_unlock(&aie->mgmt_chann_lock);
+
+	if (chann)
+		aie_free_mgmt_chann(chann);
+}
+
+/*
+ * A management message that times out destroys the channel, and the mailbox
+ * gives up on a channel it cannot read. Either way firmware can no longer be
+ * reached until the hardware is started again.
+ */
+bool aie_mgmt_chann_alive(struct aie_device *aie)
+{
+	bool alive;
+
+	mutex_lock(&aie->mgmt_chann_lock);
+	alive = aie->mgmt_chann && xdna_mailbox_channel_alive(aie->mgmt_chann);
+	mutex_unlock(&aie->mgmt_chann_lock);
+
+	return alive;
+}
+
+/* Send a management message without waiting for its response. */
+int aie_send_mgmt_msg(struct aie_device *aie, struct xdna_mailbox_msg *msg)
+{
+	int ret = -ENODEV;
+
+	mutex_lock(&aie->mgmt_chann_lock);
+	if (aie->mgmt_chann)
+		ret = xdna_mailbox_send_msg(aie->mgmt_chann, msg);
+	mutex_unlock(&aie->mgmt_chann_lock);
+
+	return ret;
 }
 
 int aie_send_mgmt_msg_wait(struct aie_device *aie, struct xdna_mailbox_msg *msg)
 {
 	struct amdxdna_dev *xdna = aie->xdna;
 	struct xdna_notify *hdl = msg->handle;
+	struct mailbox_channel *chann;
 	int ret;
 
-	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
-
-	if (!aie->mgmt_chann)
+	mutex_lock(&aie->mgmt_chann_lock);
+	chann = aie->mgmt_chann;
+	if (!chann) {
+		mutex_unlock(&aie->mgmt_chann_lock);
 		return -ENODEV;
+	}
 
-	ret = xdna_send_msg_wait(xdna, aie->mgmt_chann, msg);
+	ret = xdna_send_msg_wait(xdna, chann, msg);
+	/* Firmware can no longer be trusted to answer; destroy the channel. */
 	if (ret == -ETIME)
-		aie_destroy_chann(aie, &aie->mgmt_chann);
+		aie->mgmt_chann = NULL;
+	mutex_unlock(&aie->mgmt_chann_lock);
+
+	if (ret == -ETIME)
+		aie_free_mgmt_chann(chann);
 
 	if (!ret && *hdl->status) {
 		XDNA_ERR(xdna, "command opcode 0x%x failed, status 0x%x",

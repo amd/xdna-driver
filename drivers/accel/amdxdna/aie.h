@@ -62,6 +62,15 @@ struct aie_msg_ops {
 
 struct aie_device {
 	struct amdxdna_dev *xdna;
+	/*
+	 * Serializes management messages, held across each send and the wait
+	 * for its response, and guards mgmt_chann, which is published, cleared
+	 * and read under it. The mailbox transport's send runs under it, and so
+	 * does the RX drain of a wait that timed out, which waits for every
+	 * pending response and async callback; those callbacks must never take
+	 * this lock.
+	 */
+	struct mutex mgmt_chann_lock;
 	struct mailbox_channel *mgmt_chann;
 	struct xdna_mailbox_chann_res mgmt_x2i;
 	struct xdna_mailbox_chann_res mgmt_i2x;
@@ -175,7 +184,10 @@ struct amdxdna_rev_vbnv {
 
 /* aie.c */
 void aie_dump_mgmt_chann_debug(struct aie_device *aie);
-void aie_destroy_chann(struct aie_device *aie, struct mailbox_channel **chann);
+void aie_set_mgmt_chann(struct aie_device *aie, struct mailbox_channel *chann);
+void aie_destroy_mgmt_chann(struct aie_device *aie);
+bool aie_mgmt_chann_alive(struct aie_device *aie);
+int aie_send_mgmt_msg(struct aie_device *aie, struct xdna_mailbox_msg *msg);
 int aie_send_mgmt_msg_wait(struct aie_device *aie, struct xdna_mailbox_msg *msg);
 int aie_check_protocol(struct aie_device *aie);
 int aie_check_cert_protocol(struct aie_device *aie, u32 cert_major, u32 cert_minor);

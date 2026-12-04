@@ -188,6 +188,10 @@ struct amdxdna_dev_hdl *aie4_dev_hdl_alloc(struct amdxdna_dev *xdna)
 	/* The driver fills the HSA queue and rings the doorbell by default. */
 	ndev->kernel_submit = true;
 
+	/* Only fails for lack of memory, which the callers report. */
+	if (drmm_mutex_init(&xdna->ddev, &ndev->aie.mgmt_chann_lock))
+		return NULL;
+
 	xa_init_flags(&ndev->cert_comp_xa, XA_FLAGS_ALLOC);
 	mutex_init(&ndev->cert_comp_lock);
 	aie4_async_note_init(ndev);
