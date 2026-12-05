@@ -10,9 +10,9 @@
  * completes the message locally. An opcode that is not implemented returns
  * -EOPNOTSUPP.
  *
- * Implemented here: firmware identity, CERT version, and AIE geometry, which
- * xrt-smi examine uses; and the partition and hardware-context opcodes the
- * shared aie4 context path sends.
+ * Implemented here: firmware identity, CERT version, AIE geometry, the
+ * partition and hardware-context opcodes, the CERT opcode timeout, and CERT
+ * fault reports handed to aie4_handle_dev_event().
  *
  * CREATE_PARTITION takes or shares an AIE column-range partition, while
  * CREATE_HW_CONTEXT creates a logical context with its own HSA queue. CERT
@@ -37,9 +37,11 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 
+#include "aie4.h"
 #include "aie4_msg_priv.h"
 #include "ve2.h"
 #include "amdxdna_drv.h"
+#include "amdxdna_error.h"
 #include "amdxdna_mailbox.h"
 #include "ve2_aie.h"
 
@@ -100,7 +102,9 @@ struct ve2_cert_handshake {
 	u32 reserved2[7];
 	u32 dbg_hsa_addr_high;
 	u32 dbg_hsa_addr_low;
-	u32 reserved3[42];
+	u32 reserved3[39];
+	u32 opcode_timeout_config;	/* CERT opcode deadlock interval, ms; 0 = off */
+	u32 reserved4[2];
 };
 
 static_assert(sizeof(struct ve2_cert_handshake) == 0x104);
@@ -108,10 +112,29 @@ static_assert(offsetof(struct ve2_cert_handshake, ctx_switch_req) == 0x14);
 static_assert(offsetof(struct ve2_cert_handshake, cert_idle_status) == 0x1c);
 static_assert(offsetof(struct ve2_cert_handshake, host_time_high) == 0x30);
 static_assert(offsetof(struct ve2_cert_handshake, dbg_hsa_addr_high) == 0x54);
+static_assert(offsetof(struct ve2_cert_handshake, opcode_timeout_config) == 0xf8);
+
+/* Handshake offsets of the per-uC health fields. */
+#define VE2_HS_IDLE_STATUS_OFF		0x1c
+#define VE2_HS_MISC_STATUS_OFF		0x20
+#define VE2_HS_RESTORE_PAGE_OFF		0x40
+#define VE2_HS_RESTORE_PAGE_IDX		GENMASK(14, 0)
+#define VE2_HS_RESTORE_PAGE_OFFSET	GENMASK(31, 16)
+#define VE2_HS_RUNLIST_READ_IDX_OFF	0x70
+#define VE2_HS_VM_FW_STATE_OFF		0xa0
+#define VE2_HS_VM_PAGE_OFF		0xa4
+#define VE2_HS_VM_PPC_OFF		0xa8
+#define VE2_HS_EXC_EAR_OFF		0xac
+#define VE2_HS_EXC_ESR_OFF		0xb0
+#define VE2_HS_EXC_PC_OFF		0xb4
+
+#define VE2_APP_HEALTH_MAJOR		2
+#define VE2_APP_HEALTH_MINOR		1
 
 struct ve2_ctx;
 
 struct ve2_part {
+	struct mailbox			*mb;
 	struct device			*aie_dev;
 	struct amdxdna_dev		*xdna;
 	struct ve2_ctx			*active;
@@ -144,6 +167,7 @@ struct ve2_ctx {
 	u64			*write_index;
 	u32			id;
 	bool			queued;
+	bool			faulted; /* CERT fault already reported */
 };
 
 struct mailbox {
@@ -162,6 +186,7 @@ struct mailbox {
 	char				cert_date[VE2_FW_DATE_LEN];
 	struct xarray			parts; /* struct ve2_part, by AIE partition id */
 	struct xarray			ctxs; /* struct ve2_ctx, by hardware context id */
+	u32				cert_timeout_ms; /* from runtime config, see start_cert */
 	DECLARE_BITMAP(used_cols, VE2_MAX_COLS);
 };
 
@@ -506,6 +531,7 @@ static int ve2_part_alloc(struct mailbox *mb, u32 start, u32 count,
 	part->num_col = count;
 	part->users = 1;
 	part->xdna = mb->xdna;
+	part->mb = mb;
 	part->aie_dev = ve2_aie_partition_request(start, count, ve2_part_event, part,
 						  &part->id);
 	if (IS_ERR(part->aie_dev)) {
@@ -663,6 +689,7 @@ static int ve2_part_start_cert(struct ve2_part *part, struct ve2_ctx *ctx)
 		hs[col].dbg_hsa_addr_low = VE2_HS_ADDR_INVALID;
 		hs[col].host_time_high = upper_32_bits(host_time);
 		hs[col].host_time_low = lower_32_bits(host_time);
+		hs[col].opcode_timeout_config = READ_ONCE(part->mb->cert_timeout_ms);
 
 		hs_data[col].addr = &hs[col];
 		hs_data[col].size = sizeof(*hs);
@@ -789,6 +816,132 @@ static int ve2_part_dispatch_locked(struct ve2_part *part, struct ve2_ctx *ctx)
 	return ve2_part_ring_locked(part);
 }
 
+static u32 ve2_hs_word(const void *hs, u32 off)
+{
+	return le32_to_cpup((const __le32 *)(hs + off));
+}
+
+/*
+ * Fill @report from the CERT handshake of each column of @part. Caller holds
+ * part->sched_lock.
+ */
+static void ve2_part_health_locked(struct ve2_part *part, u32 hw_ctx_id,
+				   struct aie4_msg_app_health_report *report)
+{
+	struct ve2_cert_handshake *hs;
+	u32 num_uc;
+	u32 col;
+	int ret;
+
+	memset(report, 0, sizeof(*report));
+	hs = kzalloc_obj(*hs);
+	num_uc = hs ? min_t(u32, part->num_col, AIE4_MPNPUFW_MAX_UC_COUNT) : 0;
+	for (col = 0; col < num_uc; col++) {
+		struct uc_health_info *uc = &report->uc_info[col];
+		u32 restore;
+
+		ret = ve2_aie_priv_read(part->aie_dev,
+					((size_t)col << VE2_COL_SHIFT) + VE2_CERT_HANDSHAKE_OFF,
+					sizeof(*hs), hs);
+		if (ret) {
+			XDNA_ERR(part->xdna, "handshake read failed col %u ret %d", col, ret);
+			break;
+		}
+
+		restore = ve2_hs_word(hs, VE2_HS_RESTORE_PAGE_OFF);
+		uc->uc_idx = part->start_col + col;
+		uc->uc_idle_status = ve2_hs_word(hs, VE2_HS_IDLE_STATUS_OFF);
+		uc->misc_status = ve2_hs_word(hs, VE2_HS_MISC_STATUS_OFF);
+		uc->fw_state = ve2_hs_word(hs, VE2_HS_VM_FW_STATE_OFF);
+		uc->page_idx = ve2_hs_word(hs, VE2_HS_VM_PAGE_OFF);
+		uc->offset = ve2_hs_word(hs, VE2_HS_VM_PPC_OFF);
+		uc->restore_page = FIELD_GET(VE2_HS_RESTORE_PAGE_IDX, restore);
+		uc->restore_offset = FIELD_GET(VE2_HS_RESTORE_PAGE_OFFSET, restore);
+		uc->uc_ear = ve2_hs_word(hs, VE2_HS_EXC_EAR_OFF);
+		uc->uc_esr = ve2_hs_word(hs, VE2_HS_EXC_ESR_OFF);
+		uc->uc_pc = ve2_hs_word(hs, VE2_HS_EXC_PC_OFF);
+		if (!col)
+			report->runlist_read_idx = ve2_hs_word(hs, VE2_HS_RUNLIST_READ_IDX_OFF);
+	}
+	kfree(hs);
+
+	report->version = FIELD_PREP(AIE4_APP_HEALTH_MAJOR_VER, VE2_APP_HEALTH_MAJOR) |
+			  FIELD_PREP(AIE4_APP_HEALTH_MINOR_VER, VE2_APP_HEALTH_MINOR);
+	report->context_id = hw_ctx_id;
+	report->ctx_num_uc = FIELD_PREP(AIE4_APP_HEALTH_CTX_STATUS, AIE4_CTX_STATUS_ERROR) |
+			     FIELD_PREP(AIE4_APP_HEALTH_NUM_UC, col);
+}
+
+struct ve2_ctx_error_work {
+	struct work_struct		work;
+	struct aie_device		*aie;
+	struct aie4_async_ctx_error	err;
+};
+
+/* Runs off sched_lock: the handler takes dev_lock and destroys the context. */
+static void ve2_ctx_error_worker(struct work_struct *work)
+{
+	struct ve2_ctx_error_work *ew = container_of(work, struct ve2_ctx_error_work, work);
+
+	aie4_handle_dev_event(ew->aie, AIE4_ASYNC_EVENT_TYPE_CTX_ERROR, &ew->err);
+	kfree(ew);
+}
+
+/*
+ * Queue a UC_CRITICAL_ERROR report for @ctx. Returns false if it could not be
+ * queued. Caller holds part->sched_lock.
+ */
+static bool ve2_part_post_ctx_error_locked(struct ve2_part *part, struct ve2_ctx *ctx)
+{
+	struct ve2_ctx_error_work *ew;
+
+	ew = kzalloc_obj(*ew);
+	if (!ew)
+		return false;
+
+	ew->aie = to_aie_dev(part->xdna);
+	ew->err.ctx_id = ctx->id;
+	ew->err.error_type = AIE4_ASYNC_EVENT_CTX_ERR_UC_CRITICAL_ERROR;
+	ve2_part_health_locked(part, ctx->id, &ew->err.app_health_report);
+
+	INIT_WORK(&ew->work, ve2_ctx_error_worker);
+	if (!amdxdna_async_events_queue_work(ew->aie, &ew->work)) {
+		kfree(ew);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Report a CERT fault latched in the lead uC's misc_status, once per context.
+ * Returns true while the active context is faulted, so nothing is dispatched
+ * behind it.
+ */
+static bool ve2_part_check_fault_locked(struct ve2_part *part)
+{
+	struct ve2_ctx *ctx = part->active;
+	u32 misc = 0;
+
+	if (!ctx)
+		return false;
+	if (ctx->faulted)
+		return true;
+
+	if (ve2_aie_priv_read(part->aie_dev, VE2_CERT_HANDSHAKE_OFF + VE2_HS_MISC_STATUS_OFF,
+			      sizeof(misc), &misc) || !misc)
+		return false;
+
+	XDNA_ERR(part->xdna, "CERT fault on partition 0x%x, ctx %u, misc_status 0x%x",
+		 part->id, ctx->id, misc);
+	if (!ve2_part_post_ctx_error_locked(part, ctx)) {
+		XDNA_ERR(part->xdna, "cannot report CERT fault of ctx %u", ctx->id);
+		return false;
+	}
+
+	ctx->faulted = true;
+	return true;
+}
+
 static void ve2_part_scheduler(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
@@ -797,7 +950,8 @@ static void ve2_part_scheduler(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&part->sched_lock);
-	if (part->torn_down || list_empty(&part->runq))
+	if (part->torn_down || ve2_part_check_fault_locked(part) ||
+	    list_empty(&part->runq))
 		goto out;
 
 	next = list_first_entry(&part->runq, struct ve2_ctx, run_node);
@@ -831,6 +985,29 @@ static void ve2_part_scheduler(struct work_struct *work)
 	}
 out:
 	mutex_unlock(&part->sched_lock);
+}
+
+/* The CERT opcode timeout applies to CERTs started after this message. */
+static int ve2_op_set_runtime_cfg(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
+{
+	const struct aie4_msg_set_runtime_cfg_req *req = (const void *)msg->send_data;
+	struct aie4_msg_set_runtime_cfg_resp resp = { };
+	u32 timeout_ms;
+
+	if (msg->send_size < sizeof(*req))
+		return -EINVAL;
+
+	switch (req->type) {
+	case AIE4_RUNTIME_CONFIG_CERT_TIMEOUT:
+		memcpy(&timeout_ms, req->data, sizeof(timeout_ms));
+		WRITE_ONCE(mb->cert_timeout_ms, timeout_ms);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	resp.status = AIE4_MSG_STATUS_SUCCESS;
+	return ve2_reply(msg, &resp, sizeof(resp));
 }
 
 static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
@@ -1147,6 +1324,9 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mailbox_chann,
 		break;
 	case AIE4_MSG_OP_DESTROY_PARTITION:
 		ret = ve2_op_destroy_partition(mb, msg);
+		break;
+	case AIE4_MSG_OP_SET_RUNTIME_CONFIG:
+		ret = ve2_op_set_runtime_cfg(mb, msg);
 		break;
 	case AIE4_MSG_OP_CREATE_HW_CONTEXT:
 		ret = ve2_op_create_hw_context(mb, msg);
