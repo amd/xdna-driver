@@ -36,9 +36,52 @@ enum io_test_bo_type {
 
 struct io_test_bo {
   size_t init_offset = 0;
-  std::vector<char> ubuf;
+  std::vector<char> ubuf;         // heap memory of a ubuf BO (ubuf_backing::heap)
+  void *uptr = nullptr;           // a ubuf's own mapping (other ubuf_backing kinds)
+  size_t usize = 0;               // size of that mapping, page aligned
+  std::shared_ptr<void> umem;     // unmaps uptr; declared before tbo so the BO goes first
   std::shared_ptr<bo> tbo;
 };
+
+/*
+ * What new ubuf BOs are backed by:
+ *  - heap:         a slice of a std::vector, as an application would pass a
+ *                  malloc() buffer; the default.
+ *  - private_anon: MAP_PRIVATE anonymous; MADV_DONTNEED gives new zero pages.
+ *  - shared_anon:  MAP_SHARED anonymous; MADV_DONTNEED drops only the PTEs.
+ *  - shared_file:  MAP_SHARED of an unlinked file in $XDNA_SHIM_UBUF_DIR
+ *                  (default /var/tmp); pages can be written back and evicted.
+ */
+enum class ubuf_backing { heap, private_anon, shared_anon, shared_file };
+
+void
+set_ubuf_backing(ubuf_backing backing);
+
+/** Directory that shared_file ubufs are created in. */
+std::string
+ubuf_file_dir();
+
+/** Map @size bytes (page aligned) the way set_ubuf_backing() selected; heap maps private anonymous memory. */
+std::shared_ptr<void>
+map_ubuf_memory(size_t size);
+
+/**
+ * Skip the test unless the driver tracks user pointer BOs on @dev with HMM,
+ * as it does with PASID: the device reaches such a BO at its user address and
+ * follows changes to the range. Without PASID (force_iova) the driver pins the
+ * pages and maps them at an IOVA instead, and the device keeps those pages
+ * whatever the application does with the range.
+ */
+void
+require_ubuf_hmm(device* dev);
+
+/** Skip the test unless the driver pins user pointer BOs on @dev (force_iova). */
+void
+require_ubuf_pinned(device* dev);
+
+// Fill @cmd_bo with an ERT_CMD_CHAIN runlist of the commands in @cmd_bos.
+void
+io_test_init_runlist_cmd(bo* cmd_bo, std::vector<bo*>& cmd_bos);
 
 class io_test_bo_set_base
 {
@@ -73,6 +116,17 @@ public:
   void
   sync_before_run();
 
+  /**
+   * Whether sync_before_run() writes back the input, parameters and mc_code
+   * BOs, the data BOs the device only reads (default true). A test clears it
+   * when the kernel, not the CPU, put the data there (pages zeroed, copied on
+   * write, read back from a file): on aie2 only a flush by the driver, at
+   * submit (PASID), or by the shim, at BO creation (no PASID), may then make
+   * it reach the device.
+   */
+  void
+  set_sync_inputs(bool sync);
+
   void
   sync_after_run();
 
@@ -95,6 +149,10 @@ public:
   void
   reset_cmd_header();
 
+  /** Zero the output BO and sync it to the device, so a later run has to rewrite it. */
+  void
+  clear_output();
+
   std::array<io_test_bo, IO_TEST_BO_MAX_TYPES>&
   get_bos();
 
@@ -110,6 +168,7 @@ protected:
   xrt::elf m_elf = {};
   uint32_t m_kernel_index;
   uint32_t m_cached_header = 0;
+  bool m_sync_inputs = true;
   const int m_FLAG_USR_BUF =  1 << 0;
   const int m_FLAG_OPT =      1 << 1;
   const int m_FLAG_NO_FILL =  1 << 2;
@@ -191,7 +250,8 @@ private:
 class elf_preempt_io_test_bo_set : public io_test_bo_set_base
 {
 public:
-  elf_preempt_io_test_bo_set(device *dev, const std::string& tag = "", const flow_type* flow = nullptr);
+  elf_preempt_io_test_bo_set(device *dev, const std::string& tag = "", const flow_type* flow = nullptr,
+                             bool use_ubuf = false);
 
   void
   init_cmd(hw_ctx& hwctx, bool dump) override;
