@@ -35,9 +35,15 @@
 #include <condition_variable>
 #include <csignal>
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <linux/magic.h>
+#include <sys/statfs.h>
 #include <sys/types.h>
 
 // FIXME
@@ -111,30 +117,6 @@ alloc_and_init_bo_set(device* dev, const char *tag, const flow_type* flow = null
   }
 
   return base;
-}
-
-void
-io_test_init_runlist_cmd(bo* cmd_bo, std::vector<bo*>& cmd_bos)
-{
-  auto cmd_packet = reinterpret_cast<ert_packet *>(cmd_bo->map());
-
-  cmd_packet->state = ERT_CMD_STATE_NEW;
-  cmd_packet->count = (cmd_bos.size() * sizeof(uint64_t) +
-    sizeof(struct ert_cmd_chain_data)) / sizeof(uint32_t);
-  cmd_packet->opcode = ERT_CMD_CHAIN;
-  cmd_packet->type = ERT_SCU; /* Don't care? */
-
-  auto payload = get_ert_cmd_chain_data(cmd_packet);
-  payload->command_count = cmd_bos.size();
-  payload->submit_index = 0;
-  payload->error_index = 0;
-
-  cmd_bo->get()->reset();
-  for (size_t i = 0; i < cmd_bos.size(); i++) {
-    auto run_bo = cmd_bos[i];
-    payload->data[i] = run_bo->get()->get_properties().kmhdl;
-    cmd_bo->get()->bind_at(i, run_bo->get(), 0, run_bo->size());
-  }
 }
 
 void io_test_cmd_wait(hwqueue_handle *hwq, std::shared_ptr<bo> bo)
@@ -857,6 +839,656 @@ TEST_io_with_ubuf_bo(device::id_type id, std::shared_ptr<device>& sdev, arg_type
 {
   auto boset = create_bo_set_for_device(sdev.get(), true);
   boset->run();
+}
+
+/*
+ * HMM tracking of ubuf BOs. Without PASID the driver pins a ubuf instead and
+ * these invalidations never reach it, so they only run where PASID is on.
+ */
+namespace {
+
+void
+ubuf_madvise(io_test_bo& ibo, int advice, const char *what)
+{
+  if (!ibo.uptr)
+    throw std::runtime_error(std::string(what) + " is not a ubuf BO");
+  if (::madvise(ibo.uptr, ibo.usize, advice))
+    throw std::system_error(errno, std::generic_category(), std::string("madvise ") + what);
+}
+
+// Back new ubufs with @backing for the lifetime of this object.
+struct ubuf_backing_scope {
+  explicit ubuf_backing_scope(ubuf_backing backing) { set_ubuf_backing(backing); }
+  ~ubuf_backing_scope() { set_ubuf_backing(ubuf_backing::heap); }
+};
+
+}
+
+/*
+ * MADV_DONTNEED on the input ubufs: the driver marks them invalid and the next
+ * submit faults in the new zero pages, which the CPU has refilled. If the
+ * device kept using the old pages it would compute from stale data.
+ */
+void
+TEST_io_ubuf_refault_input(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  boset->run();
+
+  auto& bos = boset->get_bos();
+  ubuf_madvise(bos[IO_TEST_BO_INPUT], MADV_DONTNEED, "input");
+  if (bos[IO_TEST_BO_PARAMETERS].uptr)
+    ubuf_madvise(bos[IO_TEST_BO_PARAMETERS], MADV_DONTNEED, "parameters");
+  boset->reload_inputs();
+  boset->clear_output();
+  boset->run();
+}
+
+/*
+ * MADV_DONTNEED on the output ubuf: the device must write the result into the
+ * new pages the CPU now sees, not into the pages that were dropped.
+ */
+void
+TEST_io_ubuf_refault_output(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  boset->run();
+
+  ubuf_madvise(boset->get_bos()[IO_TEST_BO_OUTPUT], MADV_DONTNEED, "output");
+  boset->run();
+}
+
+/*
+ * Reclaim: back the ubufs with a file on a disk filesystem and MADV_PAGEOUT
+ * them, which writes them back and evicts them. The data stays in the file, so
+ * the next run must fault it back in and still verify without a reload.
+ */
+void
+TEST_io_ubuf_refault_pageout(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  struct statfs sfs;
+  auto dir = ubuf_file_dir();
+  if (::statfs(dir.c_str(), &sfs))
+    throw test_skip("cannot stat " + dir);
+  if (sfs.f_type == TMPFS_MAGIC)
+    throw test_skip(dir + " is tmpfs, its pages can only be paged out to swap; "
+                    "set XDNA_SHIM_UBUF_DIR to a disk filesystem");
+
+  ubuf_backing_scope file_backed(ubuf_backing::shared_file);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  boset->run();
+
+  auto& bos = boset->get_bos();
+  size_t resident = 0, total = 0;
+  for (auto type : {IO_TEST_BO_INPUT, IO_TEST_BO_PARAMETERS, IO_TEST_BO_OUTPUT}) {
+    auto& ibo = bos[type];
+    if (!ibo.uptr)
+      continue;
+    if (::madvise(ibo.uptr, ibo.usize, MADV_PAGEOUT)) {
+      if (errno == EINVAL)
+        throw test_skip("MADV_PAGEOUT is not supported");
+      throw std::system_error(errno, std::generic_category(), "madvise MADV_PAGEOUT");
+    }
+    std::vector<unsigned char> vec(ibo.usize / sysconf(_SC_PAGESIZE));
+    if (!::mincore(ibo.uptr, ibo.usize, vec.data())) {
+      for (auto v : vec)
+        resident += v & 1;
+      total += vec.size();
+    }
+  }
+  std::cout << resident << " of " << total << " pages still resident after MADV_PAGEOUT"
+            << std::endl;
+
+  boset->run();
+}
+
+namespace {
+
+// One byte over a pipe; returns false if the other end went away.
+bool
+pipe_send(int fd)
+{
+  char c = 'x';
+  return ::write(fd, &c, 1) == 1;
+}
+
+bool
+pipe_wait(int fd)
+{
+  char c;
+  return ::read(fd, &c, 1) == 1;
+}
+
+/*
+ * A forked child that shares the parent's ubuf pages copy-on-write. Between
+ * the parent's steps it can scribble over its own copy of some buffers, and at
+ * the end it checks that its copy of the output still equals @snap, i.e. that
+ * the device never wrote into the child's memory. It only uses async-signal-safe
+ * calls plus memset/memcmp, never XRT.
+ */
+class cow_child {
+public:
+  cow_child(std::vector<io_test_bo *> scribble, io_test_bo& out, const std::vector<char>& snap)
+  {
+    if (::pipe(m_to_child) || ::pipe(m_to_parent))
+      throw std::system_error(errno, std::generic_category(), "pipe");
+    m_pid = ::fork();
+    if (m_pid < 0)
+      throw std::system_error(errno, std::generic_category(), "fork");
+    if (m_pid == 0) {
+      ::close(m_to_child[1]);
+      ::close(m_to_parent[0]);
+      if (!scribble.empty()) {
+        if (!pipe_wait(m_to_child[0]))          // the parent has its own copy now
+          ::_exit(3);
+        for (auto *ibo : scribble)
+          std::memset(ibo->uptr, 0x5a, ibo->usize);
+        pipe_send(m_to_parent[1]);
+      }
+      if (!pipe_wait(m_to_child[0]))            // the parent's run is over
+        ::_exit(3);
+      ::_exit(std::memcmp(out.uptr, snap.data(), out.usize) ? 1 : 0);
+    }
+    ::close(m_to_child[0]);
+    ::close(m_to_parent[1]);
+  }
+
+  ~cow_child()
+  {
+    if (m_pid > 0) {
+      ::kill(m_pid, SIGKILL);
+      ::waitpid(m_pid, nullptr, 0);
+    }
+    ::close(m_to_child[1]);
+    ::close(m_to_parent[0]);
+  }
+
+  // Let the child scribble over its copy and wait until it has.
+  void
+  scribble()
+  {
+    if (!pipe_send(m_to_child[1]) || !pipe_wait(m_to_parent[0]))
+      throw std::runtime_error("fork child went away");
+  }
+
+  // Let the child check its output and collect the verdict.
+  void
+  check_output_untouched()
+  {
+    int status = 0;
+    pipe_send(m_to_child[1]);
+    ::waitpid(m_pid, &status, 0);
+    m_pid = -1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) == 3)
+      throw std::runtime_error("fork child failed, status " + std::to_string(status));
+    if (WEXITSTATUS(status))
+      throw std::runtime_error("the device wrote into the fork child's copy of the output");
+  }
+
+private:
+  pid_t m_pid = -1;
+  int m_to_child[2] = { -1, -1 };
+  int m_to_parent[2] = { -1, -1 };
+};
+
+std::vector<char>
+ubuf_snapshot(io_test_bo& ibo)
+{
+  auto *p = static_cast<char *>(ibo.uptr);
+  return std::vector<char>(p, p + ibo.usize);
+}
+
+// Page state of a ubuf from /proc/self/pagemap. Present and exclusively-mapped
+// bits need no privilege; the PFN reads as 0 unless the caller has
+// CAP_SYS_ADMIN.
+struct ubuf_pages {
+  size_t total = 0;
+  size_t present = 0;
+  size_t exclusive = 0;         // mapped by this process only, not shared CoW
+  uint64_t first_pfn = 0;
+};
+
+ubuf_pages
+ubuf_page_state(const io_test_bo& ibo)
+{
+  const uint64_t pm_present = 1ULL << 63;
+  const uint64_t pm_exclusive = 1ULL << 56;
+  const uint64_t pm_pfn = (1ULL << 55) - 1;
+  const size_t psz = sysconf(_SC_PAGESIZE);
+  ubuf_pages st;
+
+  st.total = (ibo.usize + psz - 1) / psz;
+  std::vector<uint64_t> ent(st.total);
+  int fd = ::open("/proc/self/pagemap", O_RDONLY);
+  if (fd < 0)
+    throw std::system_error(errno, std::generic_category(), "open /proc/self/pagemap");
+  off_t off = reinterpret_cast<uintptr_t>(ibo.uptr) / psz * sizeof(uint64_t);
+  ssize_t n = ::pread(fd, ent.data(), ent.size() * sizeof(uint64_t), off);
+  int err = errno;
+  ::close(fd);
+  if (n != static_cast<ssize_t>(ent.size() * sizeof(uint64_t)))
+    throw std::system_error(err, std::generic_category(), "read /proc/self/pagemap");
+
+  for (auto e : ent) {
+    if (!(e & pm_present))
+      continue;
+    st.present++;
+    if (e & pm_exclusive)
+      st.exclusive++;
+  }
+  st.first_pfn = ent[0] & pm_pfn;
+  return st;
+}
+
+void
+print_ubuf_pages(const char *step, std::array<io_test_bo, IO_TEST_BO_MAX_TYPES>& bos)
+{
+  static const std::pair<int, const char *> names[] = {
+    { IO_TEST_BO_INPUT, "input" },
+    { IO_TEST_BO_PARAMETERS, "parameters" },
+    { IO_TEST_BO_OUTPUT, "output" },
+    { IO_TEST_BO_INTERMEDIATE, "intermediate" },
+    { IO_TEST_BO_MC_CODE, "mc_code" },
+  };
+
+  std::cout << step << ":" << std::endl;
+  for (const auto& n : names) {
+    auto& ibo = bos[n.first];
+    if (!ibo.uptr)
+      continue;
+    auto st = ubuf_page_state(ibo);
+    std::cout << "  " << n.second << " @" << ibo.uptr << ": " << st.present << "/" << st.total
+              << " pages present, " << st.exclusive << " exclusive, first pfn ";
+    if (st.first_pfn)
+      std::cout << "0x" << std::hex << st.first_pfn << std::dec;
+    else
+      std::cout << "n/a";
+    std::cout << std::endl;
+  }
+}
+
+}
+
+/*
+ * fork(), then the parent's CPU writes break copy-on-write: the parent gets new
+ * input and output pages, and the child keeps the original ones, into which it
+ * writes garbage. The device must read the parent's new input (or the result
+ * is wrong), write the parent's new output, and leave the child's copy alone.
+ */
+void
+TEST_io_ubuf_fork_cow(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  boset->run();
+
+  auto& bos = boset->get_bos();
+  std::vector<io_test_bo *> inputs = { &bos[IO_TEST_BO_INPUT] };
+  if (bos[IO_TEST_BO_PARAMETERS].uptr)
+    inputs.push_back(&bos[IO_TEST_BO_PARAMETERS]);
+  auto snap = ubuf_snapshot(bos[IO_TEST_BO_OUTPUT]);
+
+  cow_child child(inputs, bos[IO_TEST_BO_OUTPUT], snap);
+  boset->reload_inputs();       // the parent writes first, so it gets new input pages
+  child.scribble();             // the child's original pages now hold garbage
+  boset->clear_output();        // new output pages for the parent
+  boset->run();
+  child.check_output_untouched();
+}
+
+/*
+ * fork() with the output already zeroed, and no CPU write to any ubuf
+ * afterwards: the first write to the shared, write-protected pages is the
+ * driver's write fault at submit (HMM_PFN_REQ_WRITE). It has to break
+ * copy-on-write, so the parent gets new pages, the result lands in the
+ * parent's output, and the child's copy stays zero.
+ *
+ * Every step prints which ubuf pages the parent still shares with the child.
+ *
+ *  1. run once, so every ubuf page is present and holds valid data
+ *  2. zero the output and flush it (clear_output)
+ *  3. fork: the kernel write-protects the parent's private pages and shares
+ *     them with the child (MMU_NOTIFY_PROTECTION_PAGE invalidates the ranges)
+ *  4. run again in the parent: the submit faults the ranges in for write, and
+ *     the kernel copies every shared page into a new page of the parent's
+ *  5. the child compares its own copy of the output with the zero snapshot
+ */
+void
+TEST_io_ubuf_fork_device_cow(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  auto& bos = boset->get_bos();
+  auto& out = bos[IO_TEST_BO_OUTPUT];
+
+  // 1 + 2
+  boset->run();
+  boset->clear_output();
+  auto snap = ubuf_snapshot(out);
+  print_ubuf_pages("before fork", bos);
+
+  // 3. One pipe, parent to child: "my run is over, check your output now".
+  int to_child[2];
+  if (::pipe(to_child))
+    throw std::system_error(errno, std::generic_category(), "pipe");
+
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    int err = errno;
+    ::close(to_child[0]);
+    ::close(to_child[1]);
+    throw std::system_error(err, std::generic_category(), "fork");
+  }
+
+  if (pid == 0) {
+    // Child: no XRT, no driver calls, only reads of its own copy, then _exit().
+    char c;
+    ssize_t n;
+    ::close(to_child[1]);
+    do {
+      n = ::read(to_child[0], &c, 1);           // blocks until the parent writes
+    } while (n < 0 && errno == EINTR);
+    if (n != 1)
+      ::_exit(3);                               // the parent went away
+    ::_exit(std::memcmp(out.uptr, snap.data(), out.usize) ? 1 : 0);
+  }
+
+  // Parent
+  ::close(to_child[0]);
+  std::cout << "forked child " << pid << std::endl;
+  print_ubuf_pages("after fork (expect 0 exclusive: shared with the child)", bos);
+
+  std::string run_error;
+  try {
+    boset->run();
+  } catch (const std::exception& e) {
+    run_error = e.what();
+    std::cout << "run after fork failed: " << run_error << std::endl;
+  }
+  print_ubuf_pages("after run (expect all exclusive: the driver broke copy-on-write)", bos);
+
+  // 5
+  int status = 0;
+  char c = 'x';
+  ssize_t n;
+  do {
+    n = ::write(to_child[1], &c, 1);
+  } while (n < 0 && errno == EINTR);
+  if (n != 1)
+    std::cout << "could not wake the child: " << std::strerror(errno) << std::endl;
+  ::close(to_child[1]);
+  if (::waitpid(pid, &status, 0) != pid)
+    throw std::system_error(errno, std::generic_category(), "waitpid");
+
+  if (!WIFEXITED(status) || WEXITSTATUS(status) == 3)
+    throw std::runtime_error("fork child failed, status " + std::to_string(status));
+  bool child_touched = WEXITSTATUS(status) != 0;
+  std::cout << "child's copy of the output: " << (child_touched ? "CHANGED" : "still zero")
+            << std::endl;
+
+  if (!run_error.empty())
+    throw std::runtime_error("run after fork failed: " + run_error);
+  if (child_touched)
+    throw std::runtime_error("the device wrote into the fork child's copy of the output");
+}
+
+/*
+ * mprotect() the output read-only and back: the permission change invalidates
+ * the range, and the next run faults it in again with write access.
+ */
+void
+TEST_io_ubuf_mprotect_roundtrip(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  boset->run();
+
+  auto& out = boset->get_bos()[IO_TEST_BO_OUTPUT];
+  if (::mprotect(out.uptr, out.usize, PROT_READ))
+    throw std::system_error(errno, std::generic_category(), "mprotect read-only");
+  if (::mprotect(out.uptr, out.usize, PROT_READ | PROT_WRITE))
+    throw std::system_error(errno, std::generic_category(), "mprotect read-write");
+  boset->clear_output();
+  boset->run();
+}
+
+/*
+ * Leave the output read-only after creating it writable: the driver keeps
+ * asking for write access, so faulting the range in fails and so must the run.
+ * The device must never write into the read-only pages.
+ */
+void
+TEST_io_ubuf_mprotect_readonly(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  boset->run();
+
+  auto& out = boset->get_bos()[IO_TEST_BO_OUTPUT];
+  boset->clear_output();
+  if (::mprotect(out.uptr, out.usize, PROT_READ))
+    throw std::system_error(errno, std::generic_category(), "mprotect read-only");
+
+  bool failed = false;
+  try {
+    boset->run();
+  } catch (const std::exception& e) {
+    std::cout << "run on a read-only output failed as expected: " << e.what() << std::endl;
+    failed = true;
+  }
+  ::mprotect(out.uptr, out.usize, PROT_READ | PROT_WRITE);
+  if (!failed)
+    throw std::runtime_error("run on a read-only output ubuf succeeded");
+}
+
+/*
+ * munmap() an input ubuf, then submit: the driver marks the range unmapped and
+ * never faults it in again, so the device access fails and the command must
+ * end in an error, not complete or hang.
+ */
+void
+TEST_io_ubuf_munmap_submit(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  const uint32_t timeout_ms = 30000;
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  auto boset = create_bo_set_for_device(sdev.get(), true);
+  auto& bos = boset->get_bos();
+  auto& in = bos[IO_TEST_BO_INPUT];
+
+  if (!in.umem)
+    throw std::runtime_error("input is not a ubuf BO");
+
+  hw_ctx hwctx{sdev.get(), "good"};
+  auto hwq = hwctx.get()->get_hw_queue();
+  boset->init_cmd(hwctx, false);
+  boset->sync_before_run();          // the CPU cache flush still needs the mapping
+  boset->reset_cmd_header();
+
+  in.umem.reset();                   // munmap(): MMU_NOTIFY_UNMAP for the input range
+  in.uptr = nullptr;
+
+  auto cbo = bos[IO_TEST_BO_CMD].tbo.get();
+  hwq->submit_command(cbo->get());
+  if (!hwq->wait_command(cbo->get(), timeout_ms))
+    throw std::runtime_error("command on an unmapped ubuf did not finish in " +
+                             std::to_string(timeout_ms) + " ms");
+
+  auto state = reinterpret_cast<ert_start_kernel_cmd *>(cbo->map())->state;
+  std::cout << "command state " << state << std::endl;
+  if (state == ERT_CMD_STATE_COMPLETED)
+    throw std::runtime_error("command completed on an unmapped ubuf");
+}
+
+/*
+ * A runlist of two commands, each with its own BOs: the two commands use
+ * different input and output ubufs. munmap() the second command's input right
+ * after submitting the runlist. munmap() does not wait for the device, so the
+ * second command reads an input whose pages are gone: it must not produce a
+ * correct result. The first command's BOs are untouched, so it must complete
+ * with the right output, and the device must still work afterwards.
+ */
+void
+TEST_io_ubuf_munmap_runlist(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  constexpr int cmds_per_list = 2;
+  const uint32_t timeout_ms = 30000;
+  using clock = std::chrono::steady_clock;
+  auto ms = [](clock::time_point a, clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  auto dev = sdev.get();
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+
+  hw_ctx hwctx{dev, "good"};
+  auto hwq = hwctx.get()->get_hw_queue();
+  std::vector<std::unique_ptr<io_test_bo_set_base>> sets;
+  std::vector<bo*> cmds;
+  for (int i = 0; i < cmds_per_list; i++) {
+    sets.push_back(create_bo_set_for_device(dev, true));
+    sets.back()->init_cmd(hwctx, false);
+    sets.back()->clear_output();
+    sets.back()->sync_before_run();
+    sets.back()->reset_cmd_header();
+    cmds.push_back(sets.back()->get_bos()[IO_TEST_BO_CMD].tbo.get());
+  }
+
+  auto& bos0 = sets[0]->get_bos();
+  auto& bos1 = sets[1]->get_bos();
+  auto& in1 = bos1[IO_TEST_BO_INPUT];
+  if (!bos0[IO_TEST_BO_INPUT].umem || !in1.umem ||
+      !bos0[IO_TEST_BO_OUTPUT].umem || !bos1[IO_TEST_BO_OUTPUT].umem)
+    throw std::runtime_error("input or output is not a ubuf BO");
+  if (bos0[IO_TEST_BO_INPUT].uptr == in1.uptr ||
+      bos0[IO_TEST_BO_OUTPUT].uptr == bos1[IO_TEST_BO_OUTPUT].uptr)
+    throw std::runtime_error("the two commands share an input or output ubuf");
+
+  auto cbo = std::make_unique<bo>(dev, 0x1000ul, XCL_BO_FLAGS_EXECBUF);
+  io_test_init_runlist_cmd(cbo.get(), cmds);
+  auto *pkt = reinterpret_cast<ert_packet *>(cbo->map());
+  auto *chain = get_ert_cmd_chain_data(pkt);
+
+  auto t_submit = clock::now();
+  hwq->submit_command(cbo->get());
+  auto t_unmap = clock::now();
+  in1.umem.reset();                   // munmap() the second command's input
+  in1.uptr = nullptr;
+  auto t_unmapped = clock::now();
+  std::cout << "munmap() started " << ms(t_submit, t_unmap) << " ms after submit and took "
+            << ms(t_unmap, t_unmapped) << " ms" << std::endl;
+
+  if (!hwq->wait_command(cbo->get(), timeout_ms))
+    throw std::runtime_error("runlist did not finish in " + std::to_string(timeout_ms) +
+                             " ms after munmap()");
+  std::cout << "runlist state " << pkt->state << ", error index " << chain->error_index
+            << ", " << ms(t_submit, clock::now()) << " ms from submit to completion"
+            << std::endl;
+
+  // The commands of a runlist keep their submitted state; mark the ones that
+  // ran to completion before checking their output.
+  auto verify = [&](int i) {
+    reinterpret_cast<ert_start_kernel_cmd *>(cmds[i]->map())->state = ERT_CMD_STATE_COMPLETED;
+    sets[i]->sync_after_run();
+    sets[i]->verify_result();
+  };
+
+  // Whether the first command ran shows in its output, which was cleared
+  // before the run: error_index does not tell, a runlist that times out
+  // without a firmware health report has it at 0.
+  try {
+    verify(0);
+  } catch (const std::exception& e) {
+    throw std::runtime_error("first command (runlist state " + std::to_string(pkt->state) +
+                             ", error index " + std::to_string(chain->error_index) + "): " +
+                             e.what());
+  }
+  std::cout << "first command: output verified" << std::endl;
+
+  if (pkt->state == ERT_CMD_STATE_COMPLETED) {
+    bool correct = true;
+    try {
+      verify(1);
+    } catch (const std::exception&) {
+      correct = false;
+    }
+    if (correct)
+      throw std::runtime_error("second command produced the right output although its "
+                               "input was unmapped before it ran");
+    std::cout << "second command: completed with a wrong output" << std::endl;
+  } else {
+    std::cout << "second command: failed" << std::endl;
+  }
+
+  // The device must still work after a command hit an unmapped ubuf.
+  create_bo_set_for_device(dev, true)->run();
+}
+
+/*
+ * munmap() a ubuf right after submitting a runlist whose job uses it and then
+ * hangs: a good command on ubufs (index 0) followed by long_run (index 1), which
+ * keeps the context busy until the firmware times it out. Both are one job, so
+ * the job that holds the ubuf is still in flight, stuck, while munmap() runs.
+ * A driver that waits for a BO's jobs before letting its memory go would make
+ * munmap() wait for the hang to be recovered.
+ *
+ * Nothing may hang: munmap() must return, the runlist must finish (it times
+ * out), and the device must still run a ubuf IO afterwards. The test prints
+ * how long munmap() took and whether the runlist was still running by then.
+ */
+void
+TEST_io_ubuf_munmap_behind_timeout(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  static const flow_type flow_full = FULL_ELF;
+  const uint32_t timeout_ms = 60000;
+  using clock = std::chrono::steady_clock;
+  auto ms = [](clock::time_point a, clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  auto dev = sdev.get();
+
+  ubuf_backing_scope mapped(ubuf_backing::private_anon);
+  hw_ctx hwctx{dev, "good", &flow_full};
+  auto hwq = hwctx.get()->get_hw_queue();
+
+  auto good = create_bo_set_for_device(dev, true, "good", &flow_full);
+  auto& in = good->get_bos()[IO_TEST_BO_INPUT];
+  if (!in.umem)
+    throw std::runtime_error("input is not a ubuf BO");
+  good->init_cmd(hwctx, false);
+  good->sync_before_run();
+
+  auto longrun = create_bo_set_for_device(dev, false, "long_run");
+  longrun->init_cmd(hwctx, false);
+  longrun->sync_before_run();
+
+  // Runlist: good on ubufs (index 0), then long_run (index 1).
+  std::vector<bo*> cmds = {
+    good->get_bos()[IO_TEST_BO_CMD].tbo.get(),
+    longrun->get_bos()[IO_TEST_BO_CMD].tbo.get(),
+  };
+  auto cbo = std::make_unique<bo>(dev, 0x1000ul, XCL_BO_FLAGS_EXECBUF);
+  io_test_init_runlist_cmd(cbo.get(), cmds);
+  auto *pkt = reinterpret_cast<ert_packet *>(cbo->map());
+
+  auto t_submit = clock::now();
+  hwq->submit_command(cbo->get());
+  auto t_unmap = clock::now();
+  in.umem.reset();                    // munmap() the input of the runlist's job
+  auto t_unmapped = clock::now();
+  bool running = pkt->state < ERT_CMD_STATE_COMPLETED;
+  std::cout << "munmap() took " << ms(t_unmap, t_unmapped) << " ms, "
+            << ms(t_submit, t_unmapped) << " ms after submit; the runlist "
+            << (running ? "was still running" : "had already finished") << std::endl;
+
+  if (!hwq->wait_command(cbo->get(), timeout_ms))
+    throw std::runtime_error("runlist did not finish in " + std::to_string(timeout_ms) +
+                             " ms after munmap()");
+  std::cout << "runlist state " << pkt->state << ", finished " << ms(t_submit, clock::now())
+            << " ms after submit" << std::endl;
+
+  // The device must still work after the hang and the unmapped ubuf.
+  create_bo_set_for_device(dev, true)->run();
 }
 
 void
