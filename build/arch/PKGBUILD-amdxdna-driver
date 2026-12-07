@@ -35,15 +35,24 @@ package() {
     return 1
   fi
 
-  local drv_name=$(basename "$tarball" .tar.gz)
+  # DKMS keys the source tree on PACKAGE_NAME, and the tree must live at
+  # /usr/src/<PACKAGE_NAME>-<PACKAGE_VERSION>. The upstream template sets
+  # PACKAGE_NAME=xrt-amdxdna while this package installs to amdxdna-$pkgver and
+  # relies on the Arch dkms hooks (which key on the directory name). Align
+  # PACKAGE_NAME to the directory/module name so there is a single registration
+  # (amdxdna/$pkgver); otherwise the module is registered twice and the second
+  # dkms install aborts with exit 6 (issue #1866).
+  local drv_name=amdxdna
   local drv_src_dir="/usr/src/${drv_name}-${pkgver}"
 
   install -Dm644 "$dkms_conf_src" "$pkgdir/${drv_src_dir}/dkms.conf"
+  sed -i -E "s/^PACKAGE_NAME=.*/PACKAGE_NAME=${drv_name}/" "$pkgdir/${drv_src_dir}/dkms.conf"
   install -Dm755 "$configure_kernel_src" "$pkgdir/${drv_src_dir}/configure_kernel.sh"
-  install -Dm755 "${xdna_build_dir}/package/postinst" "$pkgdir/${drv_src_dir}/postinst"
-  install -Dm755 "${xdna_build_dir}/package/prerm" "$pkgdir/${drv_src_dir}/prerm"
 
-  tar -xzf "$tarball" -C "$pkgdir/${drv_src_dir}"
+  # Extract as root rather than the build user so the packaged DKMS source tree
+  # is owned by root:root (issue #1866 ownership note).
+  tar --no-same-owner -xzf "$tarball" -C "$pkgdir/${drv_src_dir}"
+  chown -R 0:0 "$pkgdir/${drv_src_dir}"
 
   install -Dm644 /dev/stdin "$pkgdir/etc/modules-load.d/amdxdna.conf" <<< "amdxdna"
 }
