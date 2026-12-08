@@ -497,6 +497,25 @@ static int aie2_hw_suspend(struct amdxdna_dev *xdna)
 	return 0;
 }
 
+static int aie2_hwctx_unpause_cb(struct amdxdna_hwctx *hwctx, void *arg)
+{
+	aie2_hwctx_job_unpause(hwctx);
+	return 0;
+}
+
+/*
+ * Unpause every context after a failed resume. A context left without a fw
+ * context has no mailbox channel, so its submitters fail instead of waiting
+ * for a restart that does not come.
+ */
+static void aie2_hwctx_unpause_all(struct amdxdna_dev *xdna)
+{
+	struct amdxdna_client *client;
+
+	list_for_each_entry(client, &xdna->client_list, node)
+		amdxdna_hwctx_walk(client, NULL, NULL, aie2_hwctx_unpause_cb);
+}
+
 static int aie2_hw_resume(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_client *client;
@@ -505,6 +524,7 @@ static int aie2_hw_resume(struct amdxdna_dev *xdna)
 	ret = aie2_hw_start(xdna);
 	if (ret) {
 		XDNA_ERR(xdna, "Start hardware failed, %d", ret);
+		aie2_hwctx_unpause_all(xdna);
 		return ret;
 	}
 
@@ -520,6 +540,7 @@ static int aie2_hw_resume(struct amdxdna_dev *xdna)
 		 */
 		XDNA_ERR(xdna, "Management channel lost, stopping hardware");
 		aie2_hw_suspend(xdna);
+		aie2_hwctx_unpause_all(xdna);
 		return -ENODEV;
 	}
 
