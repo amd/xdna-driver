@@ -606,8 +606,8 @@ static void amdxdna_gem_dev_obj_free(struct drm_gem_object *gobj)
 }
 
 /*
- * Mark the umap covering @vma invalid, or every umap of @abo when @vma is NULL,
- * and queue @abo so the next submit faults the ranges in.
+ * Mark the umap covering @vma invalid and queue @abo so the next submit faults
+ * the range in.
  */
 static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 				      struct vm_area_struct *vma)
@@ -628,9 +628,7 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 		list_add_tail(&abo->node, &client->bo_invalid_list);
 	abo->mem.map_invalid = true;
 	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
-		if (!vma) {
-			mapp->invalid = true;
-		} else if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
+		if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
 			mapp->invalid = true;
 			break;
 		}
@@ -639,11 +637,6 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 
 	if (client)
 		srcu_read_unlock(&client->hwctx_srcu, srcu_idx);
-}
-
-void amdxdna_mark_map_invalid(struct amdxdna_gem_obj *abo)
-{
-	amdxdna_mark_mapp_invalid(abo, NULL);
 }
 
 static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,

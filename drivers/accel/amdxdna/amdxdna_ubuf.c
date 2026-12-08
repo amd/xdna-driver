@@ -31,8 +31,6 @@ static int amdxdna_ubuf_hmm_register(struct amdxdna_client *client,
 
 	ret = amdxdna_hmm_register(abo, client->mm, va_ent->vaddr, va_ent->len,
 				   vma->vm_flags & VM_WRITE);
-	if (!ret && !(vma->vm_flags & (VM_PFNMAP | VM_IO)))
-		amdxdna_mark_map_invalid(abo);
 
 unlock:
 	mmap_write_unlock(client->mm);
