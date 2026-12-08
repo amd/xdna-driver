@@ -1,11 +1,14 @@
 # Older split packages registered the amdxdna module a second time as
 # xrt-amdxdna/<ver> and left its source tree under /usr/src. pre_remove does
 # not run on an upgrade, so drop those here to converge on a single amdxdna
-# DKMS registration (issue #1866).
+# DKMS registration (issue #1866). The plugin runs the same cleanup so a
+# plugin-only upgrade migrates too.
 _cleanup_legacy_dkms() {
   command -v dkms >/dev/null 2>&1 || return 0
   local v
-  dkms status 2>/dev/null | sed -nE 's#^xrt-amdxdna/([^,]+),.*#\1#p' | sort -u | while read -r v; do
+  # Match both "xrt-amdxdna/<ver>, <kernel>, ..." and source-only
+  # "xrt-amdxdna/<ver>: added" status forms.
+  dkms status 2>/dev/null | sed -nE 's#^xrt-amdxdna/([^,:]+).*#\1#p' | sort -u | while read -r v; do
     echo "Removing legacy DKMS registration xrt-amdxdna/${v}"
     dkms remove "xrt-amdxdna/${v}" --all >/dev/null 2>&1 || true
   done
