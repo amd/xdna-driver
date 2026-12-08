@@ -48,6 +48,10 @@ package() {
 
   install -Dm644 "$dkms_conf_src" "$pkgdir/${drv_src_dir}/dkms.conf"
   sed -i -E "s/^PACKAGE_NAME=.*/PACKAGE_NAME=${drv_name}/" "$pkgdir/${drv_src_dir}/dkms.conf"
+  if ! grep -qx "PACKAGE_NAME=${drv_name}" "$pkgdir/${drv_src_dir}/dkms.conf"; then
+    error "Failed to set PACKAGE_NAME in dkms.conf"
+    return 1
+  fi
   install -Dm755 "$configure_kernel_src" "$pkgdir/${drv_src_dir}/configure_kernel.sh"
 
   # Extract as root rather than the build user so the packaged DKMS source tree
