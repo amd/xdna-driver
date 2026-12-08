@@ -1761,6 +1761,44 @@ int amdxdna_drm_get_bo_usage(struct drm_device *dev, struct amdxdna_drm_get_arra
 	return 0;
 }
 
+/*
+ * The NPU does not snoop the CPU caches (aie2). Pages hmm_range_fault() has just
+ * put in the range may have been written by the kernel with the CPU: zeroed for
+ * a new anonymous page, copied to break copy-on-write after fork(), migrated,
+ * collapsed into a huge page, or decompressed on swap-in. Their data can still
+ * sit in dirty cache lines, so the device would read stale memory, and a later
+ * flush by user space would write those lines over the device's results. Write
+ * them back before the device uses the pages. User space cannot do it: the
+ * pages are replaced behind its back, after its last sync.
+ *
+ * The pages are the ones hmm_range_fault() stored in @range->hmm_pfns, which
+ * holds no reference on them. They stay in the range, and so cannot be freed,
+ * only as long as no invalidation runs: amdxdna_hmm_invalidate() takes
+ * notifier_lock for writing before any of them is unmapped. So the caller
+ * holds notifier_lock and has checked with mmu_interval_read_retry() that the
+ * range was not invalidated since the fault.
+ */
+static void amdxdna_hmm_flush_range(struct hmm_range *range)
+{
+	unsigned long i, npages = (range->end - range->start) >> PAGE_SHIFT;
+	struct page *pages[32];
+	int n = 0;
+
+	if (!IS_ENABLED(CONFIG_X86))
+		return;
+
+	/* hmm_range_fault() succeeded with HMM_PFN_REQ_FAULT: every entry is a page. */
+	for (i = 0; i < npages; i++) {
+		pages[n++] = hmm_pfn_to_page(range->hmm_pfns[i]);
+		if (n == ARRAY_SIZE(pages)) {
+			drm_clflush_pages(pages, n);
+			n = 0;
+		}
+	}
+	if (n)
+		drm_clflush_pages(pages, n);
+}
+
 static int amdxdna_populate_range(struct amdxdna_gem_obj *abo)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
@@ -1834,6 +1872,8 @@ again:
 		mmput(mm);
 		goto again;
 	}
+	/* No invalidation since the fault: the pages are still in the range. */
+	amdxdna_hmm_flush_range(&mapp->range);
 	mapp->invalid = false;
 	up_write(&xdna->notifier_lock);
 	mutex_unlock(&mapp->lock);
