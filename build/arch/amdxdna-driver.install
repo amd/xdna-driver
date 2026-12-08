@@ -1,0 +1,33 @@
+# Older split packages registered the amdxdna module a second time as
+# xrt-amdxdna/<ver> and left its source tree under /usr/src. pre_remove does
+# not run on an upgrade, so drop those here to converge on a single amdxdna
+# DKMS registration (issue #1866).
+_cleanup_legacy_dkms() {
+  command -v dkms >/dev/null 2>&1 || return 0
+  local v
+  dkms status 2>/dev/null | sed -nE 's#^xrt-amdxdna/([^,]+),.*#\1#p' | sort -u | while read -r v; do
+    echo "Removing legacy DKMS registration xrt-amdxdna/${v}"
+    dkms remove "xrt-amdxdna/${v}" --all >/dev/null 2>&1 || true
+  done
+  rm -rf /usr/src/xrt-amdxdna-* 2>/dev/null || true
+}
+
+# The DKMS pacman hook builds the module at the end of this transaction and
+# modules-load.d loads it on boot, so point the user at how to load it now.
+_load_hint() {
+  if lsmod | grep -q '^amdxdna '; then
+    echo "An older amdxdna module is still loaded; reboot to use the rebuilt one."
+  else
+    echo "Load the module now with: sudo modprobe amdxdna (it also loads on boot)."
+  fi
+}
+
+post_install() {
+  _cleanup_legacy_dkms
+  _load_hint
+}
+
+post_upgrade() {
+  _cleanup_legacy_dkms
+  _load_hint
+}
