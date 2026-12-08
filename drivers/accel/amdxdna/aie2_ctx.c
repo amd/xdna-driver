@@ -120,7 +120,7 @@ static void aie2_job_put(struct amdxdna_sched_job *job)
 void aie2_hwctx_job_pause(struct amdxdna_hwctx *hwctx)
 {
 	mutex_lock(&hwctx->priv->io_lock);
-	hwctx->priv->job_paused = true;
+	WRITE_ONCE(hwctx->priv->job_paused, true);
 	mutex_unlock(&hwctx->priv->io_lock);
 }
 
@@ -503,11 +503,6 @@ static void aie2_job_run(struct amdxdna_sched_job *job)
 	trace_xdna_job(hwctx->name, "job run", seq,
 		       job->drv_cmd ? job->drv_cmd->opcode : DEFAULT_IO);
 
-	if (!hwctx->priv->mbox_chann) {
-		ret = -ENODEV;
-		goto abort_job;
-	}
-
 	if (!mmget_not_zero(job->mm)) {
 		ret = -ESRCH;
 		goto abort_job;
@@ -564,17 +559,10 @@ abort_job:
 
 void aie2_hwctx_job_unpause(struct amdxdna_hwctx *hwctx)
 {
-	struct amdxdna_sched_job *job, *next;
-
 	mutex_lock(&hwctx->priv->io_lock);
-	hwctx->priv->job_paused = false;
-	list_for_each_entry_safe(job, next, &hwctx->priv->paused_job_list,
-				 aie2_job_paused_list) {
-		list_del(&job->aie2_job_paused_list);
-		aie2_job_run(job);
-		/* job may be freed now, do not access it */
-	}
+	WRITE_ONCE(hwctx->priv->job_paused, false);
 	mutex_unlock(&hwctx->priv->io_lock);
+	wake_up_all(&hwctx->priv->job_unpause_wq);
 }
 
 static int aie2_hwctx_col_list(struct amdxdna_hwctx *hwctx)
@@ -712,7 +700,7 @@ void aie2_hwctx_abort(struct amdxdna_hwctx *hwctx)
 	 * the fw context, which aborts every in-flight job.
 	 */
 	aie2_release_resource(hwctx);
-	/* Paused and later jobs find no mailbox channel and abort too. */
+	/* Waiting and later submitters find no mailbox channel and fail. */
 	aie2_hwctx_job_unpause(hwctx);
 }
 
@@ -805,7 +793,7 @@ int aie2_hwctx_init(struct amdxdna_hwctx *hwctx)
 	}
 
 	mutex_init(&priv->io_lock);
-	INIT_LIST_HEAD(&priv->paused_job_list);
+	init_waitqueue_head(&priv->job_unpause_wq);
 
 	fs_reclaim_acquire(GFP_KERNEL);
 	might_lock(&priv->io_lock);
@@ -1289,6 +1277,20 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 		goto free_chain;
 	}
 
+wait_unpause:
+	/*
+	 * A paused context has no fw context until it is restarted or aborted.
+	 * Wait for that here rather than parking the job, so that the ranges
+	 * the job uses are faulted back in, in this context, right before the
+	 * job runs. The wait is interruptible, not freezable: the caller holds
+	 * hwctx_srcu, so the freezer unwinds the submit and the ioctl restarts
+	 * after resume. The job is not counted yet, so nothing waits for it.
+	 */
+	ret = wait_event_interruptible(hwctx->priv->job_unpause_wq,
+				       !READ_ONCE(hwctx->priv->job_paused));
+	if (ret)
+		goto put_fence;
+
 	down_read(&xdna->notifier_lock);
 	while (!list_empty(&client->bo_invalid_list)) {
 		up_read(&xdna->notifier_lock);
@@ -1301,6 +1303,24 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	}
 
 	mutex_lock(&hwctx->priv->io_lock);
+	if (hwctx->priv->job_paused) {
+		/* Paused again since the wait above. */
+		mutex_unlock(&hwctx->priv->io_lock);
+		up_read(&xdna->notifier_lock);
+		goto wait_unpause;
+	}
+	/*
+	 * An unpaused context without a mailbox channel was aborted or failed
+	 * to restart. Fail the submit before the job is counted. The channel
+	 * cannot go away until io_lock is dropped, because stopping a context
+	 * pauses it first, so aie2_job_run() below still finds it.
+	 */
+	if (!hwctx->priv->mbox_chann) {
+		mutex_unlock(&hwctx->priv->io_lock);
+		up_read(&xdna->notifier_lock);
+		ret = -ENODEV;
+		goto put_fence;
+	}
 	job->seq = hwctx->priv->seq++;
 	if (job->drv_cmd)
 		kref_get(&job->drv_cmd->refcnt);
@@ -1308,10 +1328,7 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	job->submitted = true;
 	*seq = job->seq;
 	drm_syncobj_add_point(hwctx->priv->syncobj, chain, job->aie2_job_fence, *seq);
-	if (hwctx->priv->job_paused)
-		list_add_tail(&job->aie2_job_paused_list, &hwctx->priv->paused_job_list);
-	else
-		aie2_job_run(job);
+	aie2_job_run(job);
 	/* job may be freed now, do not access it */
 	mutex_unlock(&hwctx->priv->io_lock);
 

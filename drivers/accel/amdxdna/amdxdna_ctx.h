@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (C) 2022-2024, Advanced Micro Devices, Inc.
+ * Copyright (C) 2022-2026, Advanced Micro Devices, Inc.
  */
 
 #ifndef _AMDXDNA_CTX_H_
@@ -236,7 +236,6 @@ union amdxdna_job_priv {
 	/* aie2 kernel submission */
 	struct {
 		struct dma_fence	*fence;
-		struct list_head	paused_list;
 	} aie2;
 	/* aie4 kernel submission: queue linkage + job state */
 	struct {
@@ -260,7 +259,6 @@ struct amdxdna_sched_job {
 };
 
 #define aie2_job_fence       priv.aie2.fence
-#define aie2_job_paused_list priv.aie2.paused_list
 #define aie4_job_list        priv.aie4.list
 #define aie4_job_state       priv.aie4.state
 

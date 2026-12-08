@@ -197,8 +197,9 @@ static void aie2_tdr_dead_fw_recover_all(struct amdxdna_dev *xdna)
 		/*
 		 * Firmware did not respond — attempt a best-effort power-cycle.
 		 * Context resume is always handled by the loop below regardless
-		 * of whether the reset succeeds, so paused jobs are unblocked
-		 * and can fail gracefully rather than stalling forever.
+		 * of whether the reset succeeds, so submitters waiting for a
+		 * paused context are woken and fail gracefully rather than
+		 * stalling forever.
 		 */
 		XDNA_WARN(xdna, "Firmware unresponsive, power-cycling NPU");
 		aie2_hw_reset(xdna);
