@@ -422,12 +422,17 @@ static int aie4_query_resource_info(struct amdxdna_client *client,
 	xdna = client->xdna;
 	ndev = xdna->dev_handle;
 
-	res_info.npu_clk_max = ndev->dpm_clk_tbl[ndev->max_dpm_level].hclk;
+	/*
+	 * The NPU and the AIE array share the same clock, which the firmware
+	 * reports as the AIE clock and dpm_clk_tbl keeps in .npuclk. .hclk holds
+	 * the NPUH clock.
+	 */
+	res_info.npu_clk_max = ndev->dpm_clk_tbl[ndev->max_dpm_level].npuclk;
 	if (AIE_FEATURE_ON(&ndev->aie, AIE4_QUERY_DPM_LEVEL)) {
 		aie4_max_clks_at_curr_dpm(ndev, &npuclk, &hclk);
 		res_info.npu_tops_max = AIE_DPM_TOPS(ndev, res_info.npu_clk_max);
-		res_info.npu_tops_curr = AIE_DPM_TOPS(ndev, hclk);
-		res_info.npu_curr_clk_max = hclk;
+		res_info.npu_tops_curr = AIE_DPM_TOPS(ndev, npuclk);
+		res_info.npu_curr_clk_max = npuclk;
 	} else {
 		aie4_update_counters(ndev);
 		res_info.npu_tops_max = ndev->aie.max_tops;
