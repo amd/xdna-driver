@@ -10,6 +10,14 @@ _cleanup_legacy_dkms() {
     dkms remove "xrt-amdxdna/${v}" --all >/dev/null 2>&1 || true
   done
   rm -rf /usr/src/xrt-amdxdna-* 2>/dev/null || true
+
+  # The removal above pulls amdxdna.ko if the old xrt-amdxdna registration was
+  # the one that installed it, and a plugin-only upgrade does not rebuild the
+  # unchanged driver package. Reinstall the surviving amdxdna registration for
+  # the running kernel so the module stays present.
+  dkms status 2>/dev/null | sed -nE 's#^amdxdna/([^,:]+).*#\1#p' | sort -u | while read -r v; do
+    dkms install "amdxdna/${v}" -k "$(uname -r)" >/dev/null 2>&1 || true
+  done
 }
 
 post_install() {
