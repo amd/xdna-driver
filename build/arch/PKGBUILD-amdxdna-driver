@@ -11,6 +11,7 @@ makedepends=('bash' 'git')
 provides=("${pkgname}=${pkgver}")
 conflicts=('amdxdna-driver-bin')
 options=('!debug' '!strip')
+install=amdxdna-driver.install
 
 package() {
   local xdna_build_dir="${XDNA_BUILD_DIR:-../Release}"
