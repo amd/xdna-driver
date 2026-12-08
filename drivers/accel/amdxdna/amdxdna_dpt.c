@@ -9,6 +9,9 @@
 #include <drm/drm_print.h>
 #include <linux/errno.h>
 #include <linux/jiffies.h>
+#include <linux/kstrtox.h>
+#include <linux/log2.h>
+#include <linux/moduleparam.h>
 #include <linux/pid.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
@@ -25,6 +28,45 @@
 #include "amdxdna_drv.h"
 
 /*
+ * Firmware rejects a bad ring only at enable, with INVALID_PARAM, so check
+ * the size here. Both generations want a power of two from 8K through 64M,
+ * aligned to its size (AIE2 check_dram_buffer_args(), AIE4
+ * aie_mmap_check_dram_args()). The allocator provides that alignment,
+ * except for a ring from CMA, which is aligned only up to
+ * CONFIG_CMA_ALIGNMENT. Accept no less than a page, as smaller requests are
+ * rounded up to one, and no more than the 4M default, the largest block the
+ * page allocator hands out with 4K pages.
+ */
+static int fw_log_size_set(const char *val, const struct kernel_param *kp)
+{
+	u32 min = max_t(u32, SZ_8K, PAGE_SIZE);
+	u32 size;
+
+	if (kstrtouint(val, 0, &size) || !is_power_of_2(size) || size < min ||
+	    size > AMDXDNA_DPT_FW_LOG_SIZE) {
+		pr_err("%s: '%s' is not a power of two from %u through %u bytes\n",
+		       kp->name, val, min, AMDXDNA_DPT_FW_LOG_SIZE);
+		return -EINVAL;
+	}
+
+	*(u32 *)kp->arg = size;
+	return 0;
+}
+
+static const struct kernel_param_ops fw_log_size_ops = {
+	.set	= fw_log_size_set,
+};
+
+/*
+ * Set only at load, with no sysfs node to read or write it afterwards. A
+ * ring takes its size when it is published and keeps it, so a value that
+ * changed later would not be the size of the ring in use.
+ */
+static u32 fw_log_size = AMDXDNA_DPT_FW_LOG_SIZE;
+module_param_cb(fw_log_size, &fw_log_size_ops, &fw_log_size, 0);
+MODULE_PARM_DESC(fw_log_size, "FW log ring size in bytes, a power of two from 8192, or the page size if larger, through 4194304 (Default 4194304)");
+
+/*
  * Everything that distinguishes one DPT channel from another. The firmware
  * hooks are thunks over aie->msg_ops rather than cached copies of its
  * members, because msg_ops is populated at DPT init while the channels are
@@ -33,7 +75,6 @@
 struct amdxdna_dpt_desc {
 	const char	*name;
 	const char	*irq_name;
-	size_t		 buf_size;
 	/* Start/stop the firmware producer for this channel. */
 	int		(*fw_init)(struct aie_device *aie, size_t size, u32 config);
 	int		(*fw_fini)(struct aie_device *aie);
@@ -89,7 +130,6 @@ static int amdxdna_dpt_trace_fw_fini(struct aie_device *aie)
 static const struct amdxdna_dpt_desc amdxdna_dpt_fw_log_desc = {
 	.name		= "fw_log",
 	.irq_name	= "xdna_fw_log",
-	.buf_size	= AMDXDNA_DPT_FW_LOG_SIZE,
 	.fw_init	= amdxdna_dpt_log_fw_init,
 	.fw_fini	= amdxdna_dpt_log_fw_fini,
 	.parse		= amdxdna_dpt_log_parse,
@@ -98,7 +138,6 @@ static const struct amdxdna_dpt_desc amdxdna_dpt_fw_log_desc = {
 static const struct amdxdna_dpt_desc amdxdna_dpt_fw_trace_desc = {
 	.name		= "fw_trace",
 	.irq_name	= "xdna_fw_trace",
-	.buf_size	= AMDXDNA_DPT_FW_TRACE_SIZE,
 	.fw_init	= amdxdna_dpt_trace_fw_init,
 	.fw_fini	= amdxdna_dpt_trace_fw_fini,
 };
@@ -126,8 +165,6 @@ int amdxdna_dpt_chan_init(struct amdxdna_dev *xdna)
 
 	xdna->fw_log.desc = &amdxdna_dpt_fw_log_desc;
 	xdna->fw_trace.desc = &amdxdna_dpt_fw_trace_desc;
-	xdna->fw_log.buf_size = xdna->fw_log.desc->buf_size;
-	xdna->fw_trace.buf_size = xdna->fw_trace.desc->buf_size;
 
 	ret = init_srcu_struct(&xdna->fw_log.srcu);
 	if (ret)
@@ -641,15 +678,15 @@ static void amdxdna_dpt_unpublish(struct amdxdna_dpt *dpt)
 
 /*
  * Allocate a fresh dpt handle, plant it in @chan in INACTIVE state,
- * DMA-alloc its ring buffer, then ask the backend to start emitting
- * via amdxdna_dpt_msg_init. On success the handle is fully active:
+ * DMA-alloc its @size byte ring buffer, then ask the backend to start
+ * emitting via amdxdna_dpt_msg_init. On success the handle is fully active:
  * notification has been started (best-effort), metadata has been read,
  * and status is ACTIVE. On failure the handle has already been
  * unpublished and an ERR_PTR is returned.
  */
 static struct amdxdna_dpt *
 amdxdna_dpt_publish(struct aie_device *aie, struct amdxdna_dpt_chan *chan,
-		    u32 config)
+		    u32 size, u32 config)
 {
 	struct amdxdna_dev *xdna = aie->xdna;
 	struct amdxdna_msg_buf_hdl *hdl;
@@ -669,11 +706,11 @@ amdxdna_dpt_publish(struct aie_device *aie, struct amdxdna_dpt_chan *chan,
 	dpt->status = AMDXDNA_DPT_INACTIVE;
 	dpt->config = config;
 
-	hdl = amdxdna_alloc_msg_buff(xdna, chan->buf_size);
+	hdl = amdxdna_alloc_msg_buff(xdna, size);
 	if (IS_ERR(hdl)) {
 		ret = PTR_ERR(hdl);
 		XDNA_DPT_ERR(dpt, "Failed to allocate %u byte buffer: %d",
-			     chan->buf_size, ret);
+			     size, ret);
 		kfree(dpt);
 		return ERR_PTR(ret);
 	}
@@ -846,7 +883,7 @@ static int amdxdna_fw_log_init(struct aie_device *aie, u32 level)
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
-	dpt = amdxdna_dpt_publish(aie, &xdna->fw_log, level);
+	dpt = amdxdna_dpt_publish(aie, &xdna->fw_log, fw_log_size, level);
 	if (IS_ERR(dpt)) {
 		ret = PTR_ERR(dpt);
 		return ret == -EOPNOTSUPP ? 0 : ret;
@@ -1173,7 +1210,8 @@ static int amdxdna_fw_trace_init(struct aie_device *aie, u32 categories)
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
-	dpt = amdxdna_dpt_publish(aie, &xdna->fw_trace, categories);
+	dpt = amdxdna_dpt_publish(aie, &xdna->fw_trace,
+				  AMDXDNA_DPT_FW_TRACE_SIZE, categories);
 	if (IS_ERR(dpt))
 		return PTR_ERR(dpt);
 	return 0;
@@ -1226,7 +1264,7 @@ int amdxdna_dpt_init(struct aie_device *aie)
 	ret = amdxdna_fw_log_init(aie, AMDXDNA_DPT_FW_LOG_LEVEL_DEFAULT);
 	if (ret)
 		XDNA_WARN(aie->xdna,
-			  "Failed to enable FW logging: %d. Retry through debugfs, lowering fw_log_size first if the ring could not be allocated",
+			  "Failed to enable FW logging: %d. Reload with a smaller fw_log_size if the ring could not be allocated",
 			  ret);
 
 	return 0;
