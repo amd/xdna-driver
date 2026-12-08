@@ -294,6 +294,8 @@ static void aie2_job_free(struct amdxdna_sched_job *job)
 
 	/* job->drv_cmd could be freed, so use DEFAULT_IO */
 	trace_xdna_job(hwctx->name, "job free", job->seq, DEFAULT_IO);
+	/* Drop the address-space reference aie2_cmd_submit() took. */
+	mmput_async(job->mm);
 	up(&hwctx->priv->job_sem);
 	aie2_job_put(job);
 }
@@ -326,7 +328,6 @@ aie2_sched_notify(struct amdxdna_sched_job *job)
 	aie2_tdr_signal(job->hwctx->client->xdna);
 	dma_fence_signal(fence);
 
-	mmput_async(job->mm);
 	aie2_job_free(job);
 }
 
@@ -493,6 +494,14 @@ out:
 	return ret;
 }
 
+/*
+ * Send a job that aie2_cmd_submit() has already counted, under io_lock. Do not
+ * add checks here that can reject the job, such as for its mm or the mailbox
+ * channel: they belong in aie2_cmd_submit() before the job is counted, so that
+ * they fail the submission rather than abort a job that was accepted. Building
+ * the firmware request from the command can still fail here, as can the send
+ * itself; such a job is aborted.
+ */
 static void aie2_job_run(struct amdxdna_sched_job *job)
 {
 	struct amdxdna_gem_obj *cmd_abo = job->cmd_bo;
@@ -502,11 +511,6 @@ static void aie2_job_run(struct amdxdna_sched_job *job)
 
 	trace_xdna_job(hwctx->name, "job run", seq,
 		       job->drv_cmd ? job->drv_cmd->opcode : DEFAULT_IO);
-
-	if (!mmget_not_zero(job->mm)) {
-		ret = -ESRCH;
-		goto abort_job;
-	}
 
 	amdxdna_io_stats_job_start(job->hwctx->client);
 	if (job->drv_cmd) {
@@ -534,10 +538,8 @@ static void aie2_job_run(struct amdxdna_sched_job *job)
 		else
 			ret = aie2_execbuf(hwctx, job, aie2_sched_resp_handler);
 	}
-	if (ret) {
-		mmput(job->mm);
+	if (ret)
 		goto fail;
-	}
 	/* job is submitted to device, do not access it after this point */
 	aie2_tdr_signal(hwctx->client->xdna);
 	trace_xdna_job_queue(hwctx->name, seq,
@@ -547,7 +549,6 @@ static void aie2_job_run(struct amdxdna_sched_job *job)
 
 fail:
 	amdxdna_io_stats_job_done(job->hwctx->client);
-abort_job:
 	if (job->drv_cmd)
 		job->drv_cmd->result = U32_MAX;
 	else
@@ -1257,10 +1258,21 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	struct dma_fence_chain *chain;
 	int ret;
 
+	/*
+	 * Hold a reference on the submitter's address space until the job
+	 * completes: the device works on the submitter's memory while the job
+	 * runs. Take it before the job is counted, so failing to get it only
+	 * fails the submission.
+	 */
+	if (!mmget_not_zero(job->mm)) {
+		XDNA_ERR(xdna, "Failed to get mm reference");
+		return -ESRCH;
+	}
+
 	ret = down_interruptible(&hwctx->priv->job_sem);
 	if (ret) {
 		XDNA_ERR(xdna, "Grab job sem failed, ret %d", ret);
-		return ret;
+		goto put_mm;
 	}
 
 	chain = dma_fence_chain_alloc();
@@ -1342,6 +1354,12 @@ free_chain:
 	dma_fence_chain_free(chain);
 up_sem:
 	up(&hwctx->priv->job_sem);
+put_mm:
+	/*
+	 * Not the last mm_users reference: job->mm is current->mm, and the
+	 * submitting task holds its own until the ioctl returns.
+	 */
+	mmput(job->mm);
 	return ret;
 }
 
