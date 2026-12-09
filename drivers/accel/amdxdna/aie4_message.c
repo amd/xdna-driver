@@ -296,10 +296,16 @@ int aie4_query_dpm_level(struct amdxdna_dev_hdl *ndev,
 	if (ret)
 		return ret;
 
-	if (resp.aieclk_dpm_level >= AIE4_MAX_DPM_LEVEL_COUNT ||
-	    resp.npuhclk_dpm_level >= AIE4_MAX_DPM_LEVEL_COUNT) {
-		XDNA_ERR(xdna, "invalid dpm level, aieclk: %u, npuhclk: %u",
-			 resp.aieclk_dpm_level, resp.npuhclk_dpm_level);
+	/*
+	 * Validate against ndev->max_aieclk_level and ndev->max_npuhclk_level
+	 * to ensure reported levels index into populated entries in dpm_clk_tbl.
+	 */
+	if (resp.aieclk_dpm_level > ndev->max_aieclk_level ||
+	    resp.npuhclk_dpm_level > ndev->max_npuhclk_level) {
+		XDNA_ERR(xdna,
+			 "invalid dpm level, aie: %u/%u, npu: %u/%u",
+			 resp.aieclk_dpm_level, ndev->max_aieclk_level,
+			 resp.npuhclk_dpm_level, ndev->max_npuhclk_level);
 		return -EINVAL;
 	}
 
