@@ -131,7 +131,6 @@ struct amdxdna_hwctx_priv {
 	 */
 	void                    __iomem *doorbell_addr;
 
-	struct mutex                    io_lock; /* serialize submit, protect job lists */
 	struct list_head                pending_job_list;
 	/* Head of pending_job_list, updated under io_lock; read locklessly by the
 	 * submit wait condition so it never takes a lock inside wait_event().

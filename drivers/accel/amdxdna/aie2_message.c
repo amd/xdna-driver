@@ -615,7 +615,7 @@ int aie2_config_cu(struct amdxdna_hwctx *hwctx,
 	struct amdxdna_gem_obj *abo;
 	int i;
 
-	lockdep_assert_held(&hwctx->priv->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 
 	if (!chann)
 		return -ENODEV;
@@ -1087,7 +1087,7 @@ int aie2_execbuf(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job,
 	union exec_req req;
 	int ret;
 
-	lockdep_assert_held(&hwctx->priv->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 
 	if (!chann)
 		return -ENODEV;
@@ -1128,7 +1128,7 @@ int aie2_cmdlist_multi_execbuf(struct amdxdna_hwctx *hwctx,
 	u32 op;
 	u32 i;
 
-	lockdep_assert_held(&hwctx->priv->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 
 	if (!cmd_buf)
 		return -ENOMEM;
@@ -1190,7 +1190,7 @@ int aie2_cmdlist_single_execbuf(struct amdxdna_hwctx *hwctx,
 	size_t size;
 	int ret;
 
-	lockdep_assert_held(&hwctx->priv->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 
 	if (!cmd_buf)
 		return -ENOMEM;
@@ -1234,7 +1234,7 @@ int aie2_sync_bo(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job,
 	struct sync_bo_req req;
 	int ret = 0;
 
-	lockdep_assert_held(&hwctx->priv->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 
 	req.src_addr = 0;
 	req.dst_addr = amdxdna_dev_bo_offset(abo);
@@ -1271,7 +1271,7 @@ int aie2_config_debug_bo(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *
 	struct config_debug_bo_req req;
 	struct xdna_mailbox_msg msg;
 
-	lockdep_assert_held(&hwctx->priv->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 
 	if (job->drv_cmd->opcode == ATTACH_DEBUG_BO)
 		req.config = DEBUG_BO_REGISTER;
@@ -1308,7 +1308,7 @@ void aie2_hwctx_resume_debug_bo(struct amdxdna_hwctx *hwctx)
 	struct config_debug_bo_req req = { 0 };
 	struct xdna_mailbox_msg msg = {};
 
-	lockdep_assert_held(&hwctx->priv->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 
 	if (!abo)
 		return;

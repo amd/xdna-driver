@@ -66,6 +66,7 @@ static void amdxdna_hwctx_destroy_rcu(struct amdxdna_hwctx *hwctx,
 	amdxdna_hwctx_release_expanded_heap(hwctx);
 	kvfree(hwctx->coredump);
 	kfree(hwctx->name);
+	mutex_destroy(&hwctx->io_lock);
 	kfree(hwctx);
 }
 
@@ -311,6 +312,8 @@ int amdxdna_drm_create_hwctx_ioctl(struct drm_device *dev, void *data, struct dr
 	hwctx->mem_size = args->mem_size;
 	hwctx->max_opc = args->max_opc;
 
+	mutex_init(&hwctx->io_lock);
+
 	guard(mutex)(&xdna->dev_lock);
 
 	if (!drm_dev_enter(dev, &idx)) {
@@ -365,6 +368,7 @@ release_expanded_heap:
 	amdxdna_hwctx_release_expanded_heap(hwctx);
 	drm_dev_exit(idx);
 free_hwctx:
+	mutex_destroy(&hwctx->io_lock);
 	kfree(hwctx);
 	return ret;
 }

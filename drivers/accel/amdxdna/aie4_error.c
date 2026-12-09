@@ -235,17 +235,16 @@ static void aie4_async_ctx_error_cache(struct aie_device *aie,
 	/*
 	 * Cache the full report on the owning kernel-mode context so the
 	 * timeout/recovery path can attach it to the failing command. Only
-	 * kernel-mode contexts consume it and have an initialized io_lock, which
-	 * serializes this multi-word write against that reader. The device-level
-	 * last_async_err above stays unconditional so GET_ARRAY works for all
-	 * contexts.
+	 * kernel-mode contexts consume it; io_lock serializes this multi-word
+	 * write against that reader. The device-level last_async_err above
+	 * stays unconditional so GET_ARRAY works for all contexts.
 	 */
 	hwctx = hw_ctx_id2hwctx(aie, ctx_err->ctx_id, &idx);
 	if (hwctx) {
 		struct amdxdna_hwctx_priv *priv = hwctx->priv;
 
 		if (priv->kernel_submit) {
-			mutex_lock(&priv->io_lock);
+			mutex_lock(&hwctx->io_lock);
 			memcpy(&priv->cached_ctx_error, ctx_err, sizeof(*ctx_err));
 			/*
 			 * Mark a ctx error cached: the ensuing ERROR teardown sets
@@ -253,7 +252,7 @@ static void aie4_async_ctx_error_cache(struct aie_device *aie,
 			 * TIMEOUT with this health report attached (and aborts the rest).
 			 */
 			priv->cached_ctx_error_valid = true;
-			mutex_unlock(&priv->io_lock);
+			mutex_unlock(&hwctx->io_lock);
 		}
 		srcu_read_unlock(&hwctx->client->hwctx_srcu, idx);
 	}
@@ -336,10 +335,10 @@ static void aie4_async_note_ctx_error_recover(struct aie_device *aie, u32 ctx_id
 		struct amdxdna_hwctx_priv *priv = hwctx->priv;
 
 		if (priv->kernel_submit) {
-			mutex_lock(&priv->io_lock);
+			mutex_lock(&hwctx->io_lock);
 			memset(&priv->cached_ctx_error, 0, sizeof(priv->cached_ctx_error));
 			priv->cached_ctx_error_valid = true;
-			mutex_unlock(&priv->io_lock);
+			mutex_unlock(&hwctx->io_lock);
 		}
 		srcu_read_unlock(&hwctx->client->hwctx_srcu, idx);
 	}
