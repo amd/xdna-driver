@@ -224,22 +224,20 @@ void aie4_xdna_fini(struct amdxdna_dev *xdna)
 
 /*
  * Seed ndev->dpm_clk_tbl from the transport's host-side default table, if it
- * has one, then overlay the levels the firmware reports. Without a default
- * table, levels the firmware does not report stay zero.
+ * has one, then replace it with the tables the firmware reports.
  */
 int aie4_init_dpm_freq_table(struct amdxdna_dev_hdl *ndev)
 {
 	DECLARE_AIE_MSG(aie4_msg_get_dpm_freq_table, AIE4_MSG_OP_GET_DPM_FREQ_TABLE);
 	const struct dpm_clk_freq *def_tbl = aie4_default_dpm_clk_tbl(ndev);
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
-	u32 i;
+	u32 aie_levels, npu_levels, i;
 	int ret;
 
-	if (def_tbl) {
-		for (i = 0; i < AIE4_MAX_DPM_LEVEL_COUNT && def_tbl[i].hclk; i++)
-			ndev->dpm_clk_tbl[i] = def_tbl[i];
-		ndev->max_dpm_level = i ? i - 1 : 0;
-	}
+	for (i = 0; i < AIE4_MAX_DPM_LEVEL_COUNT && def_tbl && def_tbl[i].hclk; i++)
+		ndev->dpm_clk_tbl[i] = def_tbl[i];
+	ndev->max_aieclk_level = i ? i - 1 : 0;
+	ndev->max_npuhclk_level = i ? i - 1 : 0;
 
 	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
 	if (ret) {
@@ -248,23 +246,40 @@ int aie4_init_dpm_freq_table(struct amdxdna_dev_hdl *ndev)
 		return ret;
 	}
 
-	if (resp.aieclk_table.num_levels > AIE4_MAX_DPM_LEVEL_COUNT ||
-	    resp.npuhclk_table.num_levels > AIE4_MAX_DPM_LEVEL_COUNT) {
+	aie_levels = resp.aieclk_table.num_levels;
+	npu_levels = resp.npuhclk_table.num_levels;
+
+	if (!aie_levels || !npu_levels ||
+	    aie_levels > AIE4_MAX_DPM_LEVEL_COUNT ||
+	    npu_levels > AIE4_MAX_DPM_LEVEL_COUNT) {
 		XDNA_ERR(xdna, "invalid dpm levels, aieclk: %u, npuhclk: %u",
-			 resp.aieclk_table.num_levels, resp.npuhclk_table.num_levels);
+			 aie_levels, npu_levels);
 		return -EINVAL;
 	}
 
-	for (i = 0; i < resp.aieclk_table.num_levels; i++)
+	for (i = 0; i < aie_levels; i++) {
+		if (!resp.aieclk_table.values[i]) {
+			XDNA_ERR(xdna, "invalid dpm aieclk frequency 0 at level %u", i);
+			return -EINVAL;
+		}
+	}
+
+	for (i = 0; i < npu_levels; i++) {
+		if (!resp.npuhclk_table.values[i]) {
+			XDNA_ERR(xdna, "invalid dpm npuhclk frequency 0 at level %u", i);
+			return -EINVAL;
+		}
+	}
+
+	memset(ndev->dpm_clk_tbl, 0, sizeof(ndev->dpm_clk_tbl));
+	for (i = 0; i < aie_levels; i++)
 		ndev->dpm_clk_tbl[i].npuclk = resp.aieclk_table.values[i];
-	for (i = 0; i < resp.npuhclk_table.num_levels; i++)
+
+	for (i = 0; i < npu_levels; i++)
 		ndev->dpm_clk_tbl[i].hclk = resp.npuhclk_table.values[i];
 
-	/* store the highest valid DPM level index (num_levels - 1) */
-	ndev->max_dpm_level =
-		max_t(u32, resp.aieclk_table.num_levels, resp.npuhclk_table.num_levels);
-	if (ndev->max_dpm_level)
-		ndev->max_dpm_level--;
+	ndev->max_aieclk_level = aie_levels - 1;
+	ndev->max_npuhclk_level = npu_levels - 1;
 
 	return 0;
 }
@@ -422,21 +437,15 @@ static int aie4_query_resource_info(struct amdxdna_client *client,
 	xdna = client->xdna;
 	ndev = xdna->dev_handle;
 
-	/*
-	 * The NPU and the AIE array share the same clock, which the firmware
-	 * reports as the AIE clock and dpm_clk_tbl keeps in .npuclk. .hclk holds
-	 * the NPUH clock.
-	 */
-	res_info.npu_clk_max = ndev->dpm_clk_tbl[ndev->max_dpm_level].npuclk;
+	aie4_update_counters(ndev);
+	/* On AIE4, .npuclk is the AIE clock. */
+	res_info.npu_clk_max = ndev->dpm_clk_tbl[ndev->max_aieclk_level].npuclk;
+	res_info.npu_tops_max = ndev->aie.max_tops;
+	res_info.npu_tops_curr = ndev->aie.curr_tops;
+	/* npu_curr_clk_max: the AIE clock at the current DPM level */
 	if (AIE_FEATURE_ON(&ndev->aie, AIE4_QUERY_DPM_LEVEL)) {
 		aie4_max_clks_at_curr_dpm(ndev, &npuclk, &hclk);
-		res_info.npu_tops_max = AIE_DPM_TOPS(ndev, res_info.npu_clk_max);
-		res_info.npu_tops_curr = AIE_DPM_TOPS(ndev, npuclk);
 		res_info.npu_curr_clk_max = npuclk;
-	} else {
-		aie4_update_counters(ndev);
-		res_info.npu_tops_max = ndev->aie.max_tops;
-		res_info.npu_tops_curr = ndev->aie.curr_tops;
 	}
 
 	buf_sz = min(args->buffer_size, sizeof(res_info));
@@ -482,7 +491,7 @@ static int aie4_aie_load_from_samples(struct amdxdna_dev_hdl *ndev,
 
 	elapsed_ms = second->timestamp_ms - first->timestamp_ms;
 
-	aie_clk_hz = ndev->dpm_clk_tbl[ndev->max_dpm_level].hclk;
+	aie_clk_hz = ndev->dpm_clk_tbl[ndev->max_npuhclk_level].hclk;
 	if (aie_clk_hz)
 		aie_clk_hz *= 1000000ULL;
 	else
