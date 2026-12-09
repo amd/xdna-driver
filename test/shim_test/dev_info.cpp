@@ -132,7 +132,7 @@ binary_info binary_infos[] = {
     .device = npu3_device_id,
     .revision_id = npu_any_revision_id,
     .ip_name2idx = {
-      { "DPU:dpu", {0xffffffff} },
+      { "DPU:gemm_tops", {0xffffffff} },
     },
     .path = "local_shim_test_data/npu3/gemm/gemm.elf",
     .flow = FULL_ELF,
@@ -226,7 +226,7 @@ binary_info binary_infos[] = {
     .device = npu3a_device_id,
     .revision_id = npu_any_revision_id,
     .ip_name2idx = {
-      { "DPU:dpu", {0xffffffff} },
+      { "DPU:gemm_tops", {0xffffffff} },
     },
     .path = "local_shim_test_data/npu3a/gemm/gemm.elf",
     .flow = FULL_ELF,
