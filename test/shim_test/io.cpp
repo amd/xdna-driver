@@ -1312,9 +1312,9 @@ verify_result()
           + std::to_string(words[i * 2]));
     }
 
-    // Instrumentation only, never pass/fail. Each core computes an INT8 GEMM
-    // tile of 2 * M * N * K = 2097152 ops.
-    constexpr uint64_t total_ops_per_core = 2097152;
+    // Instrumentation only, never pass/fail. Each core computes 524288000
+    // INT8 GEMM ops.
+    constexpr uint64_t total_ops_per_core = 524288000;
     double total_cycles = 0.0;
     uint32_t min_cc = UINT32_MAX;
     uint32_t max_cc = 0;
@@ -1366,10 +1366,10 @@ verify_result()
       std::cout << "gemm: " << cyc.str() << " (clock unavailable)" << std::endl;
     }
 
-    // Each core should take 276 cycles. Real hardware can report higher counts
-    // on some cores (e.g. 310, 343 seen in soak runs); keep a wide enough band
-    // that jitter is logged in the TOPS summary above rather than failing.
-    constexpr uint32_t expected_cycle_count = 276;
+    // Each core should take 64005 cycles. Real hardware can report higher
+    // counts on some cores; keep a wide enough band that jitter is logged in
+    // the TOPS summary above rather than failing.
+    constexpr uint32_t expected_cycle_count = 64005;
     constexpr uint32_t cycle_count_tolerance_pct = 25;
     constexpr uint32_t cycle_count_slack =
       (expected_cycle_count * cycle_count_tolerance_pct + 99) / 100;
