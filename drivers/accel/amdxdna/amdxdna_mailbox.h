@@ -182,11 +182,8 @@ bool xdna_mailbox_channel_alive(struct mailbox_channel *mb_chann);
  *
  * Only the PCI transport supports PASID today. It sends from the slots
  * preallocated by xdna_mailbox_start_channel() and has no lock of its own for
- * senders, relying on 1 and 2. Its receive side does not fully meet rule 3
- * yet: recording the error of a chained command in amdxdna_cmd_set_error()
- * may vmap the first sub-command BO from a response callback. The platform
- * and VE2 transports still allocate when sending and must meet rule 3 before
- * they support PASID.
+ * senders, relying on 1 and 2. The platform and VE2 transports still allocate
+ * when sending and must meet rule 3 before they support PASID.
  */
 
 /*

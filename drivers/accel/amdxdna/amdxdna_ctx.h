@@ -16,6 +16,13 @@ struct amdxdna_hwctx_priv;
 /* Driver-wide maximum hardware context id / count. */
 #define MAX_HWCTX_ID		1024
 
+/*
+ * Most sub-commands an ERT_CMD_CHAIN command may hold, and the size of
+ * job->chain_bos[]. AIE4 runs a whole chain from its queue of CTX_MAX_CMDS
+ * entries; XRT submits at most 24.
+ */
+#define AMDXDNA_MAX_CHAIN_CMDS	32
+
 enum ert_cmd_opcode {
 	ERT_START_CU = 0,
 	ERT_START_DPU = 18,
@@ -253,6 +260,13 @@ struct amdxdna_sched_job {
 	u64			seq;
 	struct amdxdna_drv_cmd	*drv_cmd;
 	struct amdxdna_gem_obj	*cmd_bo;
+	/*
+	 * Sub-command BOs of an ERT_CMD_CHAIN command, looked up and mapped at
+	 * submission and held until the job is released. chain_cnt is 0 for
+	 * any other command.
+	 */
+	u32			chain_cnt;
+	struct amdxdna_gem_obj	*chain_bos[AMDXDNA_MAX_CHAIN_CMDS];
 	union amdxdna_job_priv	priv;
 	size_t			bo_cnt;
 	struct drm_gem_object	*bos[] __counted_by(bo_cnt);

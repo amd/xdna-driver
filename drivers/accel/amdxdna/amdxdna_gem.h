@@ -115,6 +115,7 @@ static inline u64 amdxdna_gem_uva(struct amdxdna_gem_obj *abo)
 }
 
 void *amdxdna_gem_vmap(struct amdxdna_gem_obj *abo);
+void *amdxdna_gem_vmap_existing(struct amdxdna_gem_obj *abo);
 u64 amdxdna_gem_dev_addr(struct amdxdna_gem_obj *abo);
 
 static inline u64 amdxdna_dev_bo_offset(struct amdxdna_gem_obj *abo)

@@ -1117,14 +1117,11 @@ int aie2_cmdlist_multi_execbuf(struct amdxdna_hwctx *hwctx,
 {
 	struct amdxdna_gem_obj *cmdbuf_abo = aie2_cmdlist_get_cmd_buf(job);
 	struct mailbox_channel *chann = hwctx->priv->mbox_chann;
-	struct amdxdna_client *client = hwctx->client;
-	struct amdxdna_gem_obj *cmd_abo = job->cmd_bo;
+	struct amdxdna_dev *xdna = hwctx->client->xdna;
 	void *cmd_buf = amdxdna_gem_vmap(cmdbuf_abo);
-	struct amdxdna_dev *xdna = client->xdna;
-	struct amdxdna_cmd_chain *payload;
 	struct xdna_mailbox_msg msg;
+	u32 ccnt = job->chain_cnt;
 	union exec_chain_req req;
-	u32 payload_len, ccnt;
 	u32 offset = 0;
 	size_t size;
 	int ret;
@@ -1136,38 +1133,15 @@ int aie2_cmdlist_multi_execbuf(struct amdxdna_hwctx *hwctx,
 	if (!cmd_buf)
 		return -ENOMEM;
 
-	op = amdxdna_cmd_get_op(cmd_abo);
-	payload = amdxdna_cmd_get_payload(cmd_abo, &payload_len);
-	if (op != ERT_CMD_CHAIN) {
-		XDNA_DBG(xdna, "Invalid op code %d", op);
-		return -EINVAL;
-	}
-
-	if (!payload) {
-		XDNA_DBG(xdna, "Failed to get command payload");
-		return -EINVAL;
-	}
-
-	ccnt = payload->command_count;
-	if (!ccnt || payload_len < struct_size(payload, data, ccnt)) {
-		XDNA_DBG(xdna, "Invalid command count %d", ccnt);
-		return -EINVAL;
-	}
-
+	/*
+	 * Build from the sub-commands held and mapped since submission (see
+	 * amdxdna_cmd_bos_map()), not from the handles in the user-writable
+	 * command BO, so nothing is looked up or mapped here.
+	 */
 	op = ERT_INVALID_CMD;
 	for (i = 0; i < ccnt; i++) {
-		u32 boh = (u32)(payload->data[i]);
-		struct amdxdna_gem_obj *abo;
-
-		abo = amdxdna_gem_get_obj(client, boh, AMDXDNA_BO_SHARE);
-		if (!abo) {
-			XDNA_ERR(xdna, "Failed to find cmd BO %d", boh);
-			return -ENOENT;
-		}
-
 		size = cmdbuf_abo->mem.size - offset;
-		ret = aie2_cmdlist_fill_slot(cmd_buf + offset, abo, &size, &op);
-		amdxdna_gem_put_obj_async(abo);
+		ret = aie2_cmdlist_fill_slot(cmd_buf + offset, job->chain_bos[i], &size, &op);
 		if (ret)
 			return ret;
 
