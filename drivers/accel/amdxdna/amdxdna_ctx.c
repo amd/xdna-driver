@@ -161,35 +161,34 @@ int amdxdna_cmd_set_error(struct amdxdna_gem_obj *abo,
 			  enum ert_cmd_state error_state,
 			  void *err_data, size_t size)
 {
-	struct amdxdna_client *client = job->hwctx->client;
-	struct amdxdna_cmd *cmd = amdxdna_gem_vmap(abo);
-	struct amdxdna_cmd_chain *cc = NULL;
+	struct amdxdna_cmd_chain *cc;
+	struct amdxdna_cmd *cmd;
 
+	/*
+	 * The command BO and a chain's sub-command BOs are held and mapped since
+	 * submission (see amdxdna_cmd_bos_map()), so their mappings exist. Never
+	 * create one here: the mailbox response callbacks and recovery calling
+	 * this must not do a memory allocation.
+	 */
+	cmd = amdxdna_gem_vmap_existing(abo);
 	if (!cmd)
-		return -ENOMEM;
+		return -EINVAL;
 
 	cmd->header &= ~AMDXDNA_CMD_STATE;
 	cmd->header |= FIELD_PREP(AMDXDNA_CMD_STATE, error_state);
 
-	if (amdxdna_cmd_get_op(abo) == ERT_CMD_CHAIN) {
+	if (job->chain_cnt) {
 		cc = amdxdna_cmd_get_payload(abo, NULL);
-		cc->error_index = (cmd_idx < cc->command_count) ? cmd_idx : 0;
-		abo = amdxdna_gem_get_obj(client, cc->data[0], AMDXDNA_BO_SHARE);
-		if (!abo)
+		cc->error_index = (cmd_idx < job->chain_cnt) ? cmd_idx : 0;
+		abo = job->chain_bos[0];
+		cmd = amdxdna_gem_vmap_existing(abo);
+		if (!cmd)
 			return -EINVAL;
-		cmd = amdxdna_gem_vmap(abo);
-		if (!cmd) {
-			amdxdna_gem_put_obj_async(abo);
-			return -ENOMEM;
-		}
 	}
 
 	memset(cmd->data, 0xff, abo->mem.size - sizeof(*cmd));
 	if (err_data)
 		memcpy(cmd->data, err_data, min(size, abo->mem.size - sizeof(*cmd)));
-
-	if (cc)
-		amdxdna_gem_put_obj_async(abo);
 
 	return 0;
 }
@@ -655,11 +654,79 @@ put_shmem_bo:
 	return ret;
 }
 
+static void amdxdna_chain_bos_put(struct amdxdna_sched_job *job)
+{
+	u32 i;
+
+	for (i = 0; i < job->chain_cnt; i++)
+		amdxdna_gem_put_obj_async(job->chain_bos[i]);
+	job->chain_cnt = 0;
+}
+
+/*
+ * Map the command BO and, for a command chain, look up and map each
+ * sub-command and hold it in the job. This runs before the backend counts the
+ * job or takes its locks because a mapping can allocate memory, which the
+ * paths that later build, complete or abort the job must not do: the MMU
+ * notifier waits for them. It also reads the chain from the user-writable
+ * command BO only once.
+ */
+static int amdxdna_cmd_bos_map(struct amdxdna_client *client,
+			       struct amdxdna_sched_job *job)
+{
+	struct amdxdna_dev *xdna = client->xdna;
+	struct amdxdna_cmd_chain *cc;
+	struct amdxdna_gem_obj *abo;
+	u32 payload_len, ccnt, i;
+	int ret;
+
+	if (!amdxdna_gem_vmap(job->cmd_bo))
+		return -ENOMEM;
+
+	if (amdxdna_cmd_get_op(job->cmd_bo) != ERT_CMD_CHAIN)
+		return 0;
+
+	cc = amdxdna_cmd_get_payload(job->cmd_bo, &payload_len);
+	if (!cc)
+		return -EINVAL;
+
+	ccnt = READ_ONCE(cc->command_count);
+	if (!ccnt || ccnt > AMDXDNA_MAX_CHAIN_CMDS ||
+	    payload_len < struct_size(cc, data, ccnt)) {
+		XDNA_DBG(xdna, "Invalid command chain count %u", ccnt);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < ccnt; i++) {
+		u32 boh = (u32)READ_ONCE(cc->data[i]);
+
+		abo = amdxdna_gem_get_obj(client, boh, AMDXDNA_BO_SHARE);
+		if (!abo) {
+			XDNA_DBG(xdna, "Invalid sub-command BO %u", boh);
+			ret = -EINVAL;
+			goto put_bos;
+		}
+		job->chain_bos[job->chain_cnt++] = abo;
+
+		if (!amdxdna_gem_vmap(abo)) {
+			ret = -ENOMEM;
+			goto put_bos;
+		}
+	}
+
+	return 0;
+
+put_bos:
+	amdxdna_chain_bos_put(job);
+	return ret;
+}
+
 void amdxdna_job_cleanup(struct amdxdna_sched_job *job)
 {
 	trace_amdxdna_debug_point(job->hwctx->name, job->seq, "job release");
 	amdxdna_pm_suspend_put(job->hwctx->client->xdna);
 	amdxdna_arg_bos_put(job);
+	amdxdna_chain_bos_put(job);
 	amdxdna_gem_put_obj_async(job->cmd_bo);
 	mmdrop(job->mm);
 	WARN_ON(!job->submitted);
@@ -694,6 +761,10 @@ int amdxdna_cmd_submit(struct amdxdna_client *client,
 			ret = -EINVAL;
 			goto free_job;
 		}
+
+		ret = amdxdna_cmd_bos_map(client, job);
+		if (ret)
+			goto cmd_put;
 	} else if (!drv_cmd) {
 		/*
 		 * Only internal driver commands (drv_cmd != NULL) may omit a
@@ -757,6 +828,7 @@ unlock_srcu:
 put_bos:
 	amdxdna_arg_bos_put(job);
 cmd_put:
+	amdxdna_chain_bos_put(job);
 	amdxdna_gem_put_obj_async(job->cmd_bo);
 free_job:
 	if (job->mm)

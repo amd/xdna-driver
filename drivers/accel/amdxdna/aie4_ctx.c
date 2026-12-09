@@ -613,16 +613,36 @@ static void aie4_fill_health_data_locked(struct amdxdna_gem_obj *cmd_abo,
 }
 
 /*
- * Fill a command's data region with this context's cached health report. Helper
- * for the kernel-mode timeout/recovery (TDR) path to call on a failing command;
- * the TDR detection and recovery mechanism itself is not implemented here.
+ * Fill a timed-out job's command with this context's cached health report. For
+ * a command chain, identify the failing sub-command from the report's runlist
+ * index, record it in the chain's error_index and fill that sub-command. The
+ * index and the report body are read under a single io_lock hold so they cannot
+ * be taken from two different cached reports. The BOs written are held and
+ * mapped since submission (see amdxdna_cmd_bos_map()), so their mappings exist.
+ * Never create one here: the job worker must not do a memory allocation, as the
+ * MMU notifier waits for the jobs it completes.
  */
-void aie4_fill_health_data(struct amdxdna_gem_obj *cmd_abo, struct amdxdna_hwctx *hwctx)
+static void aie4_fill_health_data(struct amdxdna_sched_job *job)
 {
-	struct amdxdna_hwctx_priv *priv = hwctx->priv;
+	struct amdxdna_hwctx_priv *priv = job->hwctx->priv;
+	struct amdxdna_gem_obj *abo = job->cmd_bo;
+	struct amdxdna_hwctx *hwctx = job->hwctx;
+	struct amdxdna_cmd_chain *payload;
+	u32 i = 0;
 
 	mutex_lock(&priv->io_lock);
-	aie4_fill_health_data_locked(cmd_abo, hwctx);
+	if (job->chain_cnt) {
+		if (priv->cached_ctx_error_valid)
+			i = priv->cached_ctx_error.app_health_report.runlist_read_idx;
+		if (i >= job->chain_cnt)
+			i = 0;
+		payload = amdxdna_cmd_get_payload(job->cmd_bo, NULL);
+		if (payload)
+			payload->error_index = i;
+		abo = job->chain_bos[i];
+	}
+	if (amdxdna_gem_vmap_existing(abo))
+		aie4_fill_health_data_locked(abo, hwctx);
 	mutex_unlock(&priv->io_lock);
 }
 
@@ -1541,48 +1561,6 @@ static void job_abort(struct amdxdna_sched_job *job)
 }
 
 /*
- * For a timed-out command chain, identify the failing sub-command from the
- * cached health report's runlist index, record it in the chain's error_index,
- * and fill that sub-command's data region with the health report. The runlist
- * index and the report body are read under a single io_lock hold so they cannot
- * be taken from two different cached reports.
- */
-static void aie4_fill_chain_health_data(struct amdxdna_hwctx *hwctx,
-					struct amdxdna_gem_obj *cmd_abo)
-{
-	struct amdxdna_hwctx_priv *priv = hwctx->priv;
-	struct amdxdna_dev *xdna = hwctx->client->xdna;
-	struct amdxdna_cmd_chain *payload;
-	struct amdxdna_gem_obj *sub_abo;
-	u32 payload_len, ccnt, i = 0;
-
-	payload = amdxdna_cmd_get_payload(cmd_abo, &payload_len);
-	if (!payload) {
-		XDNA_ERR(xdna, "No chain payload for timed-out command");
-		return;
-	}
-	ccnt = payload->command_count;
-	if (!ccnt || payload_len < struct_size(payload, data, ccnt))
-		return;
-
-	mutex_lock(&priv->io_lock);
-	if (priv->cached_ctx_error_valid)
-		i = priv->cached_ctx_error.app_health_report.runlist_read_idx;
-	if (i >= ccnt)
-		i = 0;
-	payload->error_index = i;
-	sub_abo = amdxdna_gem_get_obj(hwctx->client, (u32)payload->data[i], AMDXDNA_BO_SHARE);
-	if (sub_abo)
-		aie4_fill_health_data_locked(sub_abo, hwctx);
-	mutex_unlock(&priv->io_lock);
-
-	if (sub_abo)
-		amdxdna_gem_put_obj_async(sub_abo);
-	else
-		XDNA_ERR(xdna, "Failed to find sub cmd BO %u", (u32)payload->data[i]);
-}
-
-/*
  * Complete an in-flight job that could not finish because the context hit a
  * critical firmware error and is being reset. Attach the cached health report
  * (into the failing sub-command for a chain), mark the command TIMEOUT, advance
@@ -1595,10 +1573,7 @@ static void job_timeout(struct amdxdna_sched_job *job)
 
 	XDNA_ERR(hwctx->client->xdna, "timing out %s job %lld", hwctx->name, job->seq);
 
-	if (amdxdna_cmd_get_op(job->cmd_bo) == ERT_CMD_CHAIN)
-		aie4_fill_chain_health_data(hwctx, job->cmd_bo);
-	else
-		aie4_fill_health_data(job->cmd_bo, hwctx);
+	aie4_fill_health_data(job);
 
 	amdxdna_cmd_set_state(job->cmd_bo, ERT_CMD_STATE_TIMEOUT);
 	update_read_index(hwctx, job->seq + 1);
@@ -1775,61 +1750,37 @@ bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline)
  * sub-command is published, so the caller knows whether in-flight commands must
  * still be reaped even when a later sub-command fails to enqueue.
  *
- * Security: the chain payload and its BO handles come from user space; cache
- * command_count and validate it against the payload size before walking the
- * handle array so a bogus count cannot drive an out-of-bounds read.
+ * The chain is the one amdxdna_cmd_bos_map() validated, looked up and mapped
+ * at submission and the job holds: the handles in the user-writable command BO
+ * are not read again, and nothing is looked up or mapped here.
  */
 static int submit_job_cmds(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job)
 {
-	struct amdxdna_gem_obj *cmd_abo = job->cmd_bo;
-	struct amdxdna_dev *xdna = hwctx->client->xdna;
-	struct amdxdna_cmd_chain *payload;
-	u32 op = amdxdna_cmd_get_op(cmd_abo);
-	u32 payload_len, ccnt;
-	int ret;
+	u32 ccnt = job->chain_cnt;
+	int ret = 0;
 	u32 i;
 
 	/* Single cmd. */
-	if (op == ERT_START_DPU) {
-		ret = submit_one_cmd(hwctx, cmd_abo, true, true, &job->seq);
+	if (!ccnt) {
+		ret = submit_one_cmd(hwctx, job->cmd_bo, true, true, &job->seq);
 		if (!ret)
 			job->aie4_job_state = AIE4_JOB_STATE_SUBMITTED;
 		return ret;
 	}
 
-	/* Cmd chain. */
-	payload = amdxdna_cmd_get_payload(cmd_abo, &payload_len);
-	if (!payload) {
-		XDNA_ERR(xdna, "Invalid cmd payload for chained cmd");
-		return -EINVAL;
-	}
-	ccnt = payload->command_count;
 	/*
-	 * A chain (runlist) must fit within the queue. CERT advances the host-visible
-	 * read_index only once per runlist - at the last sub-command (CHAIN_FLG_LAST_CMD),
-	 * not per sub-command - so a chain's own entries never free a queue slot until
-	 * the whole chain has been published and run. A chain longer than the queue
-	 * could therefore never publish its tail: it would block forever in
-	 * wait_till_connected_hsa_not_full() waiting for a slot that only frees at chain end.
-	 * Reject ccnt > CTX_MAX_CMDS. Also validate against the payload size before
-	 * walking the handle array so a bogus count cannot drive an out-of-bounds read.
+	 * Cmd chain. A chain (runlist) must fit within the queue. CERT advances the
+	 * host-visible read_index only once per runlist - at the last sub-command
+	 * (CHAIN_FLG_LAST_CMD), not per sub-command - so a chain's own entries never
+	 * free a queue slot until the whole chain has been published and run. A
+	 * chain longer than the queue could therefore never publish its tail: it
+	 * would block forever in wait_till_connected_hsa_not_full() waiting for a
+	 * slot that only frees at chain end. amdxdna_cmd_bos_map() rejects a chain
+	 * longer than AMDXDNA_MAX_CHAIN_CMDS, which fits.
 	 */
-	if (!ccnt || ccnt > CTX_MAX_CMDS ||
-	    payload_len < struct_size(payload, data, ccnt)) {
-		XDNA_ERR(xdna, "Invalid command count %u", ccnt);
-		return -EINVAL;
-	}
+	static_assert(AMDXDNA_MAX_CHAIN_CMDS <= CTX_MAX_CMDS);
 
 	for (i = 0; i < ccnt; i++) {
-		u32 boh = (u32)(payload->data[i]);
-		struct amdxdna_gem_obj *abo;
-
-		abo = amdxdna_gem_get_obj(hwctx->client, boh, AMDXDNA_BO_SHARE);
-		if (!abo) {
-			XDNA_ERR(xdna, "Failed to find cmd BO %u", boh);
-			ret = -ENOENT;
-			break;
-		}
 		/*
 		 * submit_one_cmd() blocks in wait_till_connected_hsa_not_full() until the
 		 * ctx is connected and a slot is free. The first sub-command (i == 0,
@@ -1841,8 +1792,8 @@ static int submit_job_cmds(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job
 		 * validation error is returned too. Break on any; a published prefix is
 		 * then reaped by the job worker's reset drain (see below).
 		 */
-		ret = submit_one_cmd(hwctx, abo, i + 1 == ccnt, i == 0, &job->seq);
-		amdxdna_gem_put_obj_async(abo);
+		ret = submit_one_cmd(hwctx, job->chain_bos[i], i + 1 == ccnt, i == 0,
+				     &job->seq);
 		if (ret)
 			break;
 		job->aie4_job_state = AIE4_JOB_STATE_SUBMITTING;
@@ -1928,8 +1879,9 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 		return -EINVAL;
 	}
 
+	/* A chain was validated at submission, see amdxdna_cmd_bos_map(). */
 	op = amdxdna_cmd_get_op(job->cmd_bo);
-	if (op != ERT_START_DPU && op != ERT_CMD_CHAIN) {
+	if (!job->chain_cnt && op != ERT_START_DPU) {
 		XDNA_ERR(xdna, "Invalid cmd opcode %d", op);
 		return -EINVAL;
 	}

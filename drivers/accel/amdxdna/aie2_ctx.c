@@ -529,7 +529,7 @@ static void aie2_job_run(struct amdxdna_sched_job *job)
 	} else {
 		amdxdna_cmd_set_state(cmd_abo, ERT_CMD_STATE_NEW);
 
-		if (amdxdna_cmd_get_op(cmd_abo) == ERT_CMD_CHAIN)
+		if (job->chain_cnt)
 			ret = aie2_cmdlist_multi_execbuf(hwctx, job,
 							 aie2_sched_cmdlist_resp_handler);
 		else if (force_cmdlist)

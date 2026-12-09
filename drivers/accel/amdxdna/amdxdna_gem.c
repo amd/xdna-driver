@@ -282,6 +282,20 @@ void *amdxdna_gem_vmap(struct amdxdna_gem_obj *abo)
 }
 
 /*
+ * Return the kernel mapping of a BO the caller knows was mapped by an earlier
+ * amdxdna_gem_vmap() and is kept alive. It never creates one, so it does no
+ * memory allocation; a missing mapping is a driver bug and returns NULL.
+ */
+void *amdxdna_gem_vmap_existing(struct amdxdna_gem_obj *abo)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	void *kva = READ_ONCE(abo->mem.kva);
+
+	drm_WARN_ON_ONCE(&xdna->ddev, !kva);
+	return kva;
+}
+
+/*
  * Free mapping established through amdxdna_gem_vmap()
  */
 static void amdxdna_gem_vunmap(struct amdxdna_gem_obj *abo)

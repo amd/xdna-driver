@@ -213,7 +213,6 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx);
 void aie4_hwctx_destroy(struct amdxdna_hwctx *hwctx, enum aie4_hwctx_flags);
 bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline);
 void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx);
-void aie4_fill_health_data(struct amdxdna_gem_obj *cmd_abo, struct amdxdna_hwctx *hwctx);
 
 /*
  * Transport hooks: one definition per build (aie4_pci.c for PCI; a future
