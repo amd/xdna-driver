@@ -119,9 +119,9 @@ static void aie2_job_put(struct amdxdna_sched_job *job)
 
 void aie2_hwctx_job_pause(struct amdxdna_hwctx *hwctx)
 {
-	mutex_lock(&hwctx->priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	WRITE_ONCE(hwctx->priv->job_paused, true);
-	mutex_unlock(&hwctx->priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 }
 
 int aie2_hwctx_stop(struct amdxdna_hwctx *hwctx)
@@ -174,10 +174,10 @@ int aie2_hwctx_restart(struct amdxdna_dev *xdna, struct amdxdna_hwctx *hwctx)
 	}
 
 	/* Messages on the context channel are sent under io_lock. */
-	mutex_lock(&hwctx->priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	ret = aie2_config_cu(hwctx, NULL);
 	if (ret) {
-		mutex_unlock(&hwctx->priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		XDNA_ERR(xdna, "Config cu failed, ret %d", ret);
 		goto destroy;
 	}
@@ -190,7 +190,7 @@ int aie2_hwctx_restart(struct amdxdna_dev *xdna, struct amdxdna_hwctx *hwctx)
 	 * own context.
 	 */
 	aie2_hwctx_resume_debug_bo(hwctx);
-	mutex_unlock(&hwctx->priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 	goto out;
 
 destroy:
@@ -560,9 +560,9 @@ fail:
 
 void aie2_hwctx_job_unpause(struct amdxdna_hwctx *hwctx)
 {
-	mutex_lock(&hwctx->priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	WRITE_ONCE(hwctx->priv->job_paused, false);
-	mutex_unlock(&hwctx->priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 	wake_up_all(&hwctx->priv->job_unpause_wq);
 }
 
@@ -803,11 +803,10 @@ int aie2_hwctx_init(struct amdxdna_hwctx *hwctx)
 		}
 	}
 
-	mutex_init(&priv->io_lock);
 	init_waitqueue_head(&priv->job_unpause_wq);
 
 	fs_reclaim_acquire(GFP_KERNEL);
-	might_lock(&priv->io_lock);
+	might_lock(&hwctx->io_lock);
 	fs_reclaim_release(GFP_KERNEL);
 
 	ret = aie2_hwctx_col_list(hwctx);
@@ -924,7 +923,6 @@ void aie2_hwctx_fini(struct amdxdna_hwctx *hwctx)
 		amdxdna_gem_put_obj_async(hwctx->priv->debug_bo);
 		hwctx->priv->debug_bo = NULL;
 	}
-	mutex_destroy(&hwctx->priv->io_lock);
 	aie2_hwctx_put_cu_bos(hwctx);
 	kfree(hwctx->col_list);
 	kfree(hwctx->priv);
@@ -1034,9 +1032,9 @@ static int aie2_hwctx_cu_config(struct amdxdna_hwctx *hwctx, void *buf, u32 size
 	if (ret)
 		goto put_cu_bos;
 
-	mutex_lock(&hwctx->priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	ret = aie2_config_cu(hwctx, aie2_config_cu_resp_handler);
-	mutex_unlock(&hwctx->priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 	if (ret) {
 		XDNA_ERR(xdna, "Config CU to firmware failed, ret %d", ret);
 		goto pm_suspend_put;
@@ -1324,10 +1322,10 @@ wait_unpause:
 		down_read(&xdna->notifier_lock);
 	}
 
-	mutex_lock(&hwctx->priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	if (hwctx->priv->job_paused) {
 		/* Paused again since the wait above. */
-		mutex_unlock(&hwctx->priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		up_read(&xdna->notifier_lock);
 		goto wait_unpause;
 	}
@@ -1338,7 +1336,7 @@ wait_unpause:
 	 * pauses it first, so aie2_job_run() below still finds it.
 	 */
 	if (!hwctx->priv->mbox_chann) {
-		mutex_unlock(&hwctx->priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		up_read(&xdna->notifier_lock);
 		ret = -ENODEV;
 		goto put_fence;
@@ -1352,7 +1350,7 @@ wait_unpause:
 	drm_syncobj_add_point(hwctx->priv->syncobj, chain, job->aie2_job_fence, *seq);
 	aie2_job_run(job);
 	/* job may be freed now, do not access it */
-	mutex_unlock(&hwctx->priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 
 	up_read(&xdna->notifier_lock);
 

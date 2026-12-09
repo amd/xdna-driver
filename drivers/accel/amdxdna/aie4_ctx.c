@@ -108,7 +108,7 @@ static struct cert_comp *aie4_get_cert_comp(struct amdxdna_hwctx *hwctx)
 	 * the kref_get here cannot race the free (which only happens once the field
 	 * is cleared under io_lock in aie4_hwctx_destroy()).
 	 */
-	guard(mutex)(&priv->io_lock);
+	guard(mutex)(&hwctx->io_lock);
 
 	cert_comp = priv->cert_comp;
 	if (cert_comp)
@@ -402,10 +402,10 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx)
 		 * doorbell is set up, so a submitter that observes the ctx connected also
 		 * sees a valid doorbell.
 		 */
-		mutex_lock(&priv->io_lock);
+		mutex_lock(&hwctx->io_lock);
 		ret = aie4_doorbell_setup(hwctx, &resp);
 		if (ret) {
-			mutex_unlock(&priv->io_lock);
+			mutex_unlock(&hwctx->io_lock);
 			aie4_put_cert_comp(cert_comp);
 			aie4_msg_destroy_context(ndev, resp.hw_context_id);
 			/* Match a clean teardown so a later fini does not re-destroy. */
@@ -425,14 +425,14 @@ int aie4_hwctx_create(struct amdxdna_hwctx *hwctx)
 		priv->cached_ctx_error_valid = false;
 		/* Publish the connected sentinel last (see comment above). */
 		WRITE_ONCE(priv->cert_comp, cert_comp);
-		mutex_unlock(&priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		hwctx->doorbell_offset = CTX_INVALID_DOORBELL;
 		wake_up_all(&priv->job_list_wq);
 	} else {
 		/* User-mode submission: hand the doorbell to user space to ring. */
-		mutex_lock(&priv->io_lock);
+		mutex_lock(&hwctx->io_lock);
 		WRITE_ONCE(priv->cert_comp, cert_comp);
-		mutex_unlock(&priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		hwctx->doorbell_offset = resp.doorbell_offset;
 	}
 
@@ -485,12 +485,12 @@ void aie4_hwctx_destroy(struct amdxdna_hwctx *hwctx, enum aie4_hwctx_flags flags
 	 * takes the drain path rather than re-parking its in-flight job.  The
 	 * kref_put runs under cert_comp_lock (aie4_put_cert_comp).
 	 */
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	if (has_reset)
 		WRITE_ONCE(priv->has_reset, true);
 	cert_comp = priv->cert_comp;
 	WRITE_ONCE(priv->cert_comp, NULL);
-	mutex_unlock(&priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 
 	if (cert_comp) {
 		wake_up_all(&cert_comp->waitq);
@@ -630,7 +630,7 @@ static void aie4_fill_health_data(struct amdxdna_sched_job *job)
 	struct amdxdna_cmd_chain *payload;
 	u32 i = 0;
 
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	if (job->chain_cnt) {
 		if (priv->cached_ctx_error_valid)
 			i = priv->cached_ctx_error.app_health_report.runlist_read_idx;
@@ -643,7 +643,7 @@ static void aie4_fill_health_data(struct amdxdna_sched_job *job)
 	}
 	if (amdxdna_gem_vmap_existing(abo))
 		aie4_fill_health_data_locked(abo, hwctx);
-	mutex_unlock(&priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 }
 
 static void aie4_hwctx_umq_fini(struct amdxdna_hwctx *hwctx)
@@ -836,12 +836,7 @@ int aie4_hwctx_init(struct amdxdna_hwctx *hwctx)
 	 */
 	priv->kernel_submit = ndev->kernel_submit;
 
-	/*
-	 * io_lock guards the per-hwctx cert_comp binding (the connected sentinel)
-	 * for every ctx, so initialize it unconditionally.  kzalloc left cert_comp
-	 * NULL: disconnected until create links it.
-	 */
-	mutex_init(&priv->io_lock);
+	/* kzalloc left cert_comp NULL: disconnected until create links it. */
 
 	/*
 	 * Kernel-mode submission: the driver fills the queue and rings the
@@ -857,7 +852,7 @@ int aie4_hwctx_init(struct amdxdna_hwctx *hwctx)
 		if (!priv->job_work_q) {
 			XDNA_ERR(xdna, "Create job_work_q failed");
 			ret = -ENOMEM;
-			goto destroy_lock;
+			goto free_priv;
 		}
 	}
 
@@ -888,8 +883,7 @@ umq_fini:
 destroy_wq:
 	if (priv->kernel_submit)
 		destroy_workqueue(priv->job_work_q);
-destroy_lock:
-	mutex_destroy(&priv->io_lock);
+free_priv:
 	kfree(priv);
 	hwctx->priv = NULL;
 	return ret;
@@ -915,7 +909,6 @@ void aie4_hwctx_fini(struct amdxdna_hwctx *hwctx)
 	/* The context is gone, so release its debug buffers. */
 	aie4_hwctx_put_fw_bufs(hwctx);
 	aie4_hwctx_umq_fini(hwctx);
-	mutex_destroy(&priv->io_lock);
 	kfree(priv);
 }
 
@@ -1138,13 +1131,13 @@ static int wait_till_connected_hsa_not_full(struct amdxdna_hwctx *hwctx,
 	int ret;
 
 	do {
-		mutex_unlock(&priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		if (!hsa_not_full) {
 			/* Killable once part of the chain is published. */
 			ret = wait_till_seq_completed(hwctx, wi - CTX_MAX_CMDS,
 						      !wait_through_reset);
 			if (ret && ret != -EAGAIN) {
-				mutex_lock(&priv->io_lock);
+				mutex_lock(&hwctx->io_lock);
 				return ret;
 			}
 			if (!ret)
@@ -1167,7 +1160,7 @@ static int wait_till_connected_hsa_not_full(struct amdxdna_hwctx *hwctx,
 			ret = wait_event_interruptible(priv->job_list_wq,
 						       aie4_hwctx_connected(hwctx) ||
 						       READ_ONCE(priv->dead));
-			mutex_lock(&priv->io_lock);
+			mutex_lock(&hwctx->io_lock);
 			if (ret)
 				return ret;
 			if (READ_ONCE(priv->dead))
@@ -1186,7 +1179,7 @@ static int wait_till_connected_hsa_not_full(struct amdxdna_hwctx *hwctx,
 		 * publishing before suspend destroys the ctx, and runtime suspend
 		 * waits for its job to be freed.
 		 */
-		mutex_lock(&priv->io_lock);
+		mutex_lock(&hwctx->io_lock);
 		if (!aie4_hwctx_connected(hwctx)) {
 			if (READ_ONCE(priv->dead))
 				return -ENODEV;
@@ -1484,21 +1477,19 @@ static struct amdxdna_sched_job *peek_running_job(struct amdxdna_hwctx *hwctx)
 	struct amdxdna_hwctx_priv *priv = hwctx->priv;
 	struct amdxdna_sched_job *job;
 
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	job = list_first_entry_or_null(&priv->running_job_list,
 				       struct amdxdna_sched_job, aie4_job_list);
-	mutex_unlock(&priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 	return job;
 }
 
 /* Remove a job from the running list once it is completed or reaped. */
 static void dequeue_running_job(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job)
 {
-	struct amdxdna_hwctx_priv *priv = hwctx->priv;
-
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	list_del(&job->aie4_job_list);
-	mutex_unlock(&priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 }
 
 static void aie4_job_release(struct kref *ref)
@@ -1629,14 +1620,14 @@ static void job_worker(struct work_struct *work)
 			 * re-queued after the faulting head was timed out - is
 			 * ABORTed, not reported TIMEOUT a second time.
 			 */
-			mutex_lock(&priv->io_lock);
+			mutex_lock(&hwctx->io_lock);
 			faulted = priv->cached_ctx_error_valid;
-			mutex_unlock(&priv->io_lock);
+			mutex_unlock(&hwctx->io_lock);
 			if (faulted) {
 				job_timeout(job);
-				mutex_lock(&priv->io_lock);
+				mutex_lock(&hwctx->io_lock);
 				priv->cached_ctx_error_valid = false;
-				mutex_unlock(&priv->io_lock);
+				mutex_unlock(&hwctx->io_lock);
 			} else {
 				job_abort(job);
 			}
@@ -1664,14 +1655,14 @@ void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx)
 	 * pending_head when it completes or unwinds, waking job_list_wq. Wait for
 	 * it so we do not tear down under an active publisher.
 	 */
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	job = READ_ONCE(priv->pending_head);
 	if (job && job->aie4_job_state == AIE4_JOB_STATE_SUBMITTING) {
-		mutex_unlock(&priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		wait_event(priv->job_list_wq,
 			   READ_ONCE(priv->pending_head) != job);
 	} else {
-		mutex_unlock(&priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 	}
 
 	/*
@@ -1837,11 +1828,11 @@ static void enqueue_pending_job(struct amdxdna_hwctx *hwctx,
 {
 	struct amdxdna_hwctx_priv *priv = hwctx->priv;
 
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	list_add_tail(&job->aie4_job_list, &priv->pending_job_list);
 	job->aie4_job_state = AIE4_JOB_STATE_PENDING;
 	update_pending_head(priv);
-	mutex_unlock(&priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 }
 
 static void cancel_pending_job(struct amdxdna_hwctx *hwctx,
@@ -1849,11 +1840,11 @@ static void cancel_pending_job(struct amdxdna_hwctx *hwctx,
 {
 	struct amdxdna_hwctx_priv *priv = hwctx->priv;
 
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	list_del(&job->aie4_job_list);
 	job->aie4_job_state = AIE4_JOB_STATE_INIT;
 	update_pending_head(priv);
-	mutex_unlock(&priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 	/* Let the next pending submitter re-check whether it is now first. */
 	wake_up_all(&priv->job_list_wq);
 }
@@ -1933,17 +1924,17 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	if (ret)
 		goto put_mm_dec;
 
-	mutex_lock(&priv->io_lock);
+	mutex_lock(&hwctx->io_lock);
 	ret = submit_job_cmds(hwctx, job);
 	if (ret) {
-		mutex_unlock(&priv->io_lock);
+		mutex_unlock(&hwctx->io_lock);
 		goto put_mm_dec;
 	}
 
 	list_move_tail(&job->aie4_job_list, &priv->running_job_list);
 	update_pending_head(priv);
 	*seq = job->seq;
-	mutex_unlock(&priv->io_lock);
+	mutex_unlock(&hwctx->io_lock);
 
 	amdxdna_io_stats_job_start(client);
 	/* Release the next pending submitter and kick the reaper. */

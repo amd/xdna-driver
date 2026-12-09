@@ -78,8 +78,7 @@ struct amdxdna_hwctx_priv {
 	struct amdxdna_gem_obj		*heap;
 	void				*mbox_chann;
 
-	/* protect seq, cmd order and job_paused */
-	struct mutex			io_lock;
+	/* protected by hwctx->io_lock: seq, cmd order and job_paused */
 	bool				job_paused;
 	/* Submitters wait here while job_paused is set. */
 	wait_queue_head_t		job_unpause_wq;

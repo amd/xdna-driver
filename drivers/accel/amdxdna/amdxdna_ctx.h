@@ -182,6 +182,11 @@ struct amdxdna_hwctx {
 	struct amdxdna_client		*client;
 	struct amdxdna_hwctx_priv	*priv;
 	char				*name;
+	/*
+	 * Serializes submission to the context and protects its job state; on
+	 * AIE2 it also serializes the messages sent on the context's channel.
+	 */
+	struct mutex			io_lock;
 
 	u32				id;
 	u32				max_opc;
