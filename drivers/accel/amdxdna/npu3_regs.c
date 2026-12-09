@@ -101,8 +101,8 @@ static int npu3_set_dpm(struct aie_device *aie, u32 dpm_level)
 
 	aie->npuclk_freq = ndev->dpm_clk_tbl[aie_lvl].npuclk;
 	aie->hclk_freq = ndev->dpm_clk_tbl[npu_lvl].hclk;
-	aie->max_tops = AIE_DPM_TOPS(ndev, ndev->dpm_clk_tbl[ndev->max_npuhclk_level].hclk);
-	aie->curr_tops = AIE_DPM_TOPS(ndev, aie->hclk_freq);
+	aie->max_tops = AIE_DPM_TOPS(ndev, ndev->dpm_clk_tbl[ndev->max_aieclk_level].npuclk);
+	aie->curr_tops = AIE_DPM_TOPS(ndev, aie->npuclk_freq);
 
 	XDNA_DBG(aie->xdna, "MP-NPU clock %d, H clock %d\n",
 		 aie->npuclk_freq, aie->hclk_freq);
@@ -129,10 +129,18 @@ static int npu3_update_counters(struct aie_device *aie)
 	aie->npuclk_freq = ndev->dpm_clk_tbl[aieclk_level].npuclk;
 	aie->hclk_freq = ndev->dpm_clk_tbl[npuhclk_level].hclk;
 	aie->max_tops = AIE_DPM_TOPS(ndev,
-				     ndev->dpm_clk_tbl[ndev->max_npuhclk_level].hclk);
-	aie->curr_tops = AIE_DPM_TOPS(ndev, aie->hclk_freq);
+				     ndev->dpm_clk_tbl[ndev->max_aieclk_level].npuclk);
+	aie->curr_tops = AIE_DPM_TOPS(ndev, aie->npuclk_freq);
 
-	/* The PMFW sensors, when present, report the measured clocks. */
+	/*
+	 * TODO: confirm with the PM team and test on 1AH_M80H.
+	 *
+	 *   PMFW metrics              PMF             here
+	 *   aieclk_freq_eff_acc  -> .npuclk_freq   -> hclk_freq   (want npuclk_freq)
+	 *   npuhclk_freq_eff_acc -> .mpnpuclk_freq -> npuclk_freq (want hclk_freq)
+	 *
+	 * npuclk_freq = AIE clock, hclk_freq = NPUH clock (DPM table path).
+	 */
 	ret = amdxdna_get_sensors(&sensors);
 	if (!ret && sensors.npuclk_freq && sensors.mpnpuclk_freq) {
 		aie->npuclk_freq = sensors.mpnpuclk_freq;

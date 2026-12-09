@@ -278,6 +278,22 @@ int aie4_init_dpm_freq_table(struct amdxdna_dev_hdl *ndev)
 	for (i = 0; i < npu_levels; i++)
 		ndev->dpm_clk_tbl[i].hclk = resp.npuhclk_table.values[i];
 
+	/*
+	 * The AIE clock and the NPUH clock have separate DPM tables of
+	 * different lengths, so each has its own max level. For example, the
+	 * firmware table of an NPU3 part:
+	 *
+	 *   DPM level  AIE clock (MHz)  NPUH clock (MHz)
+	 *   0            400              400
+	 *   1            480              960
+	 *   2            576             1108
+	 *   3            576             1200 (max NPUH)
+	 *   4            847                -
+	 *   5           1029 (max AIE)      -
+	 *
+	 * The AIE array runs on the AIE clock, so the TOPS and the AIE load use
+	 * max_aieclk_level.
+	 */
 	ndev->max_aieclk_level = aie_levels - 1;
 	ndev->max_npuhclk_level = npu_levels - 1;
 
@@ -413,9 +429,9 @@ static int aie4_query_clock_metadata(struct amdxdna_client *client,
 	aie4_update_counters(ndev);
 	snprintf(clock->mp_npu_clock.name, sizeof(clock->mp_npu_clock.name),
 		 "NPU H Clock");
-	clock->mp_npu_clock.freq_mhz = ndev->aie.npuclk_freq;
+	clock->mp_npu_clock.freq_mhz = ndev->aie.hclk_freq;
 	snprintf(clock->h_clock.name, sizeof(clock->h_clock.name), "AIE Clock");
-	clock->h_clock.freq_mhz = ndev->aie.hclk_freq;
+	clock->h_clock.freq_mhz = ndev->aie.npuclk_freq;
 
 	buf_sz = min(args->buffer_size, sizeof(*clock));
 	if (copy_to_user(u64_to_user_ptr(args->buffer), clock, buf_sz))
@@ -491,7 +507,7 @@ static int aie4_aie_load_from_samples(struct amdxdna_dev_hdl *ndev,
 
 	elapsed_ms = second->timestamp_ms - first->timestamp_ms;
 
-	aie_clk_hz = ndev->dpm_clk_tbl[ndev->max_npuhclk_level].hclk;
+	aie_clk_hz = ndev->dpm_clk_tbl[ndev->max_aieclk_level].npuclk;
 	if (aie_clk_hz)
 		aie_clk_hz *= 1000000ULL;
 	else
