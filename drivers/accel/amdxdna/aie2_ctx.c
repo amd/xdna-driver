@@ -791,6 +791,16 @@ int aie2_hwctx_init(struct amdxdna_hwctx *hwctx)
 		XDNA_DBG(xdna, "Command buf %d addr 0x%llx size 0x%lx",
 			 i, amdxdna_gem_dev_addr(abo), abo->mem.size);
 		priv->cmd_buf[i] = abo;
+
+		/*
+		 * Map it now: the command list is built in it under notifier_lock
+		 * and io_lock, where creating a mapping could allocate memory and
+		 * deadlock against the MMU notifier.
+		 */
+		if (!amdxdna_gem_vmap(abo)) {
+			ret = -ENOMEM;
+			goto free_cmd_bufs;
+		}
 	}
 
 	mutex_init(&priv->io_lock);
