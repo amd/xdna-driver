@@ -187,6 +187,11 @@ static void amdxdna_client_cleanup(struct amdxdna_client *client)
 	if (xdna->dev_info->dev_heap_max_size)
 		drm_mm_takedown(&client->dev_heap_mm);
 
+	/*
+	 * A BO closed while queued stays on the list, see
+	 * amdxdna_gem_obj_close(), and may outlive the client, held by a job
+	 * or an export: take every BO off it before the client is freed.
+	 */
 	down_write(&xdna->notifier_lock);
 	list_for_each_entry_safe(abo, tmp, &client->bo_invalid_list, node)
 		list_del_init(&abo->node);
