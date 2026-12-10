@@ -56,30 +56,23 @@ unlock:
 }
 
 /*
- * Attach @abo to @client once its range is populated. Set during the
- * populate, abo->client would let a copy-on-write fault of the range run the
- * whole notifier path: wait for every job of the client, and queue the BO,
- * which has no handle yet, on the client's invalid list for a concurrent
- * submit to pick up. Without a client the notifier only marks the range
- * invalid; queue the BO here if it did.
+ * Fail if the range of @abo was unmapped while the BO was being created: an
+ * unmapped range is never faulted in again, so the BO could not be used.
  *
- * Fail if the range was unmapped meanwhile: an unmapped range is never
- * faulted in again, so the BO could not be used.
+ * The BO is not attached to its client here: amdxdna_gem_obj_open() does it
+ * when the handle is created, and queues the BO on the client's invalid list
+ * if the range was invalidated meanwhile, including by copy-on-write broken
+ * while faulting it in. Attached earlier, a BO whose handle then fails to be
+ * created would keep pointing at a client that can go away, and could be
+ * picked up from the invalid list by a concurrent submit.
  */
-static int amdxdna_ubuf_attach(struct amdxdna_client *client,
-			       struct amdxdna_gem_obj *abo)
+static int amdxdna_ubuf_check_mapped(struct amdxdna_gem_obj *abo)
 {
-	struct amdxdna_dev *xdna = client->xdna;
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
 	struct amdxdna_umap *mapp;
-	bool invalid = false;
 	int ret = 0;
 
-	/* The notifier reads abo->client under abo->lock. */
-	mutex_lock(&abo->lock);
-	abo->client = client;
-	mutex_unlock(&abo->lock);
-
-	down_write(&xdna->notifier_lock);
+	down_read(&xdna->notifier_lock);
 	if (list_empty(&abo->mem.umap_list))
 		ret = -EFAULT;
 	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
@@ -87,11 +80,8 @@ static int amdxdna_ubuf_attach(struct amdxdna_client *client,
 			ret = -EFAULT;
 			break;
 		}
-		invalid |= mapp->invalid;
 	}
-	if (!ret && invalid && list_empty(&abo->node))
-		list_add_tail(&abo->node, &client->bo_invalid_list);
-	up_write(&xdna->notifier_lock);
+	up_read(&xdna->notifier_lock);
 
 	return ret;
 }
@@ -202,7 +192,7 @@ struct amdxdna_gem_obj *amdxdna_alloc_ubuf_bo(struct amdxdna_client *client,
 		}
 	}
 
-	ret = amdxdna_ubuf_attach(client, abo);
+	ret = amdxdna_ubuf_check_mapped(abo);
 	if (ret) {
 		XDNA_DBG(xdna, "User buffer 0x%llx unmapped during creation", va_ent->vaddr);
 		goto put_obj;
