@@ -1,0 +1,187 @@
+# Manually bump the xrt submodule to the latest commit on Xilinx/XRT and
+# open (or update) a pull request.
+#
+# Each run resets head_branch to the tip of base_branch, commits the new
+# xrt pin, force-pushes head_branch, and creates or updates the PR. No
+# new branch is created, so an existing branch such as
+# test_xrtupdate_ve2_accel can be used as the head.
+#
+# This file must exist on the repository default branch before the
+# "Run workflow" button lists it.
+name: Update XRT submodule
+
+on:
+  workflow_dispatch:
+    inputs:
+      xrt_branch:
+        description: "Xilinx/XRT branch whose tip is the latest commit"
+        required: false
+        default: master
+        type: string
+      xrt_sha:
+        description: "Optional full 40-character XRT commit. Overrides xrt_branch."
+        required: false
+        default: ""
+        type: string
+      base_branch:
+        description: "xdna-driver branch the pull request targets"
+        required: false
+        default: ve2_accel
+        type: string
+      head_branch:
+        description: "Existing branch that is reset to base_branch and receives the XRT pin commit. Must differ from base_branch."
+        required: false
+        default: test_xrtupdate_ve2_accel
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-xrt-${{ inputs.head_branch || 'test_xrtupdate_ve2_accel' }}
+  cancel-in-progress: false
+
+jobs:
+  update-xrt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_branch || 've2_accel' }}
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Resolve XRT commit
+        id: xrt
+        env:
+          XRT_BRANCH: ${{ inputs.xrt_branch || 'master' }}
+          XRT_SHA: ${{ inputs.xrt_sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${XRT_SHA}" ]]; then
+            if [[ ! "${XRT_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "xrt_sha must be a full 40-character commit id" >&2
+              exit 1
+            fi
+            SHA="${XRT_SHA,,}"
+            echo "Using provided XRT commit ${SHA}"
+          else
+            SHA=$(git ls-remote https://github.com/Xilinx/XRT.git "refs/heads/${XRT_BRANCH}" | awk '{print $1}')
+            if [[ -z "${SHA}" ]]; then
+              echo "Branch '${XRT_BRANCH}' was not found on https://github.com/Xilinx/XRT" >&2
+              exit 1
+            fi
+            echo "Latest commit on Xilinx/XRT ${XRT_BRANCH}: ${SHA}"
+          fi
+
+          CURRENT=$(git rev-parse "HEAD:xrt")
+          echo "Current xrt pin on ${{ inputs.base_branch || 've2_accel' }}: ${CURRENT}"
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "current=${CURRENT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Update submodule and open pull request
+        if: steps.xrt.outputs.sha != steps.xrt.outputs.current
+        env:
+          SHA: ${{ steps.xrt.outputs.sha }}
+          CURRENT: ${{ steps.xrt.outputs.current }}
+          BASE: ${{ inputs.base_branch || 've2_accel' }}
+          BRANCH: ${{ inputs.head_branch || 'test_xrtupdate_ve2_accel' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHORT="${SHA:0:12}"
+          if [[ "${BRANCH}" == "${BASE}" ]]; then
+            echo "head_branch must differ from base_branch (${BASE})" >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "${BRANCH}"
+          # Record the new gitlink. This does not clone Xilinx/XRT.
+          git update-index --add --cacheinfo "160000,${SHA},xrt"
+          git commit -m "$(cat <<EOF
+          Update XRT submodule to ${SHORT}
+
+          Move the xrt gitlink from ${CURRENT} to ${SHA}.
+          https://github.com/Xilinx/XRT/commit/${SHA}
+
+          Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          EOF
+          )"
+
+          # ${BRANCH} is rebuilt from the tip of ${BASE} on every run, so
+          # overwriting it is intended. A plain force is used because the
+          # checkout does not fetch ${BRANCH}, which makes --force-with-lease
+          # reject the second and later runs as stale.
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+
+          BODY=$(cat <<EOF
+          ## Summary
+          - Updates the \`xrt\` submodule to [${SHORT}](https://github.com/Xilinx/XRT/commit/${SHA}).
+          - Previous pin: \`${CURRENT}\`
+          - New pin: \`${SHA}\`
+
+          Opened by the **Update XRT submodule** workflow.
+          EOF
+          )
+
+          EXISTING=$(gh pr list \
+            --base "${BASE}" \
+            --state open \
+            --json number,headRefName \
+            --jq ".[] | select(.headRefName==\"${BRANCH}\") | .number")
+
+          if [[ -n "${EXISTING}" ]]; then
+            gh pr edit "${EXISTING}" \
+              --title "Update XRT submodule to ${SHORT}" \
+              --body "${BODY}"
+            URL=$(gh pr view "${EXISTING}" --json url --jq .url)
+            echo "Updated existing pull request ${URL}"
+          else
+            URL=$(gh pr create \
+              --base "${BASE}" \
+              --head "${BRANCH}" \
+              --title "Update XRT submodule to ${SHORT}" \
+              --body "${BODY}")
+            echo "Opened pull request ${URL}"
+          fi
+
+          {
+            echo "### XRT submodule update"
+            echo "- Base: \`${BASE}\`"
+            echo "- Previous: \`${CURRENT}\`"
+            echo "- New: \`${SHA}\`"
+            echo "- Pull request: ${URL}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Already up to date
+        if: steps.xrt.outputs.sha == steps.xrt.outputs.current
+        env:
+          SHA: ${{ steps.xrt.outputs.sha }}
+          BASE: ${{ inputs.base_branch || 've2_accel' }}
+          BRANCH: ${{ inputs.head_branch || 'test_xrtupdate_ve2_accel' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "xrt on ${BASE} is already ${SHA}. No pull request opened."
+
+          # A PR left over from an earlier run is no longer needed.
+          STALE=$(gh pr list \
+            --base "${BASE}" \
+            --state open \
+            --json number,headRefName \
+            --jq ".[] | select(.headRefName==\"${BRANCH}\") | .number")
+          if [[ -n "${STALE}" ]]; then
+            gh pr close "${STALE}" \
+              --comment "Closing: \`xrt\` on \`${BASE}\` is already at ${SHA}."
+            echo "Closed stale pull request #${STALE}"
+          fi
+
+          {
+            echo "### XRT submodule update"
+            echo "\`xrt\` on \`${BASE}\` is already \`${SHA}\`. No pull request opened."
+          } >> "${GITHUB_STEP_SUMMARY}"
