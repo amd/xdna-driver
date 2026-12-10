@@ -1,10 +1,11 @@
 # Manually bump the xrt submodule to the latest commit on Xilinx/XRT and
 # open (or update) a pull request.
 #
-# Each run resets head_branch to the tip of base_branch, commits the new
-# xrt pin, force-pushes head_branch, and creates or updates the PR. No
-# new branch is created, so an existing branch such as
-# test_xrtupdate_ve2_accel can be used as the head.
+# Each run resets the head branch to the tip of base_branch, commits the
+# new xrt pin, force-pushes the head branch, and creates or updates the
+# PR. The head defaults to test_xrtupdate_<base_branch>, so ve2_accel and
+# main get separate branches. The head branch must already exist; this
+# workflow never creates one.
 #
 # This file must exist on the repository default branch before the
 # "Run workflow" button lists it.
@@ -29,9 +30,9 @@ on:
         default: ve2_accel
         type: string
       head_branch:
-        description: "Existing branch that is reset to base_branch and receives the XRT pin commit. Must differ from base_branch."
+        description: "Leave empty to use test_xrtupdate_<base_branch>. That branch must already exist, and it must not be the base branch."
         required: false
-        default: test_xrtupdate_ve2_accel
+        default: ""
         type: string
 
 permissions:
@@ -39,7 +40,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: update-xrt-${{ inputs.head_branch || 'test_xrtupdate_ve2_accel' }}
+  group: update-xrt-${{ inputs.head_branch || format('test_xrtupdate_{0}', inputs.base_branch || 've2_accel') }}
   cancel-in-progress: false
 
 jobs:
@@ -53,7 +54,7 @@ jobs:
         id: inputs
         env:
           BASE: ${{ inputs.base_branch || 've2_accel' }}
-          HEAD_BRANCH: ${{ inputs.head_branch || 'test_xrtupdate_ve2_accel' }}
+          HEAD_BRANCH: ${{ inputs.head_branch }}
           XRT_BRANCH: ${{ inputs.xrt_branch || 'master' }}
           XRT_SHA: ${{ inputs.xrt_sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -73,8 +74,15 @@ jobs:
             fi
           }
           check_name base_branch "${BASE}"
-          check_name head_branch "${HEAD_BRANCH}"
           check_name xrt_branch "${XRT_BRANCH}"
+
+          # One head branch per base, so a run for main cannot overwrite the
+          # branch used for ve2_accel.
+          if [[ -z "${HEAD_BRANCH}" ]]; then
+            HEAD_BRANCH="test_xrtupdate_${BASE}"
+            echo "head_branch not set; using ${HEAD_BRANCH}"
+          fi
+          check_name head_branch "${HEAD_BRANCH}"
 
           if [[ -n "${XRT_SHA}" && ! "${XRT_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
             echo "xrt_sha must be a full 40-character commit id" >&2
@@ -110,14 +118,18 @@ jobs:
         id: xrt
         env:
           BASE: ${{ steps.inputs.outputs.base }}
+          HEAD_BRANCH: ${{ steps.inputs.outputs.head }}
           XRT_BRANCH: ${{ steps.inputs.outputs.xrt_branch }}
           XRT_SHA: ${{ steps.inputs.outputs.xrt_sha }}
         run: |
           set -euo pipefail
 
-          # base_branch must be a real branch of this repository.
+          # Both branches must already exist. This workflow updates the head;
+          # it does not create it.
           git ls-remote --exit-code --heads origin "refs/heads/${BASE}" >/dev/null \
-            || { echo "base_branch was not found in this repository" >&2; exit 1; }
+            || { echo "base_branch '${BASE}' was not found in this repository" >&2; exit 1; }
+          git ls-remote --exit-code --heads origin "refs/heads/${HEAD_BRANCH}" >/dev/null \
+            || { echo "head branch '${HEAD_BRANCH}' does not exist. Create it once from '${BASE}'; this workflow only updates existing branches." >&2; exit 1; }
 
           if [[ -n "${XRT_SHA}" ]]; then
             # Make sure the hash is a real commit in Xilinx/XRT before it is
