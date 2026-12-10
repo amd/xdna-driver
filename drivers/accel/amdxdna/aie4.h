@@ -153,7 +153,8 @@ struct amdxdna_dev_hdl {
 	u32				partition_id;
 	u32				num_vfs;
 	u32				total_col;
-	u32				max_dpm_level;
+	u32				max_aieclk_level;
+	u32				max_npuhclk_level;
 
 	struct dpm_clk_freq		dpm_clk_tbl[AIE4_MAX_DPM_LEVEL_COUNT];
 
