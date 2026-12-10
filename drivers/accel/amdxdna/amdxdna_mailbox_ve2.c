@@ -12,7 +12,7 @@
  *
  * Implemented here: firmware identity, CERT version, AIE geometry, the
  * partition and hardware-context opcodes, the CERT opcode timeout, and CERT
- * fault reports handed to aie4_handle_dev_event().
+ * fault and AIE tile error reports handed to aie4_handle_dev_event().
  *
  * CREATE_PARTITION takes or shares an AIE column-range partition, while
  * CREATE_HW_CONTEXT creates a logical context with its own HSA queue. CERT
@@ -144,13 +144,14 @@ struct ve2_part {
 	struct delayed_work		sched_work;
 	void				(*notify_cb)(void *data);
 	void				*notify_data;
-	spinlock_t			notify_lock; /* protects notify_cb, notify_data */
+	spinlock_t			notify_lock; /* protects notify_*, aie_error */
 	u32				id;
 	u32				start_col;
 	u32				num_col;
 	u32				users;
 	bool				torn_down;
 	bool				switch_requested;
+	bool				aie_error; /* tile errors latched, not yet reported */
 };
 
 /*
@@ -187,6 +188,10 @@ struct mailbox {
 	struct xarray			parts; /* struct ve2_part, by AIE partition id */
 	struct xarray			ctxs; /* struct ve2_ctx, by hardware context id */
 	u32				cert_timeout_ms; /* from runtime config, see start_cert */
+	/* Last AIE tile error, see ve2_mbox_last_tile_error(). dev_lock protects these. */
+	struct amdxdna_async_error	tile_err;
+	u64				tile_ctx_ts_us;
+	bool				tile_ctx_pending;
 	DECLARE_BITMAP(used_cols, VE2_MAX_COLS);
 };
 
@@ -221,6 +226,23 @@ static void ve2_part_event(u32 partition_id, void *priv)
 	spin_unlock_irqrestore(&part->notify_lock, flags);
 }
 
+/*
+ * AIE error notification: the partition latched tile errors. The scheduler
+ * reports them, since this runs with the AIE driver's aperture lock held.
+ */
+static void ve2_part_aie_error(void *priv)
+{
+	struct ve2_part *part = priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&part->notify_lock, flags);
+	if (!part->torn_down) {
+		part->aie_error = true;
+		ve2_part_schedule(part);
+	}
+	spin_unlock_irqrestore(&part->notify_lock, flags);
+}
+
 static void ve2_part_free(struct mailbox *mb, struct ve2_part *part)
 {
 	unsigned long flags;
@@ -232,6 +254,7 @@ static void ve2_part_free(struct mailbox *mb, struct ve2_part *part)
 	spin_unlock_irqrestore(&part->notify_lock, flags);
 	cancel_delayed_work_sync(&part->sched_work);
 	xa_erase(&mb->parts, part->id);
+	ve2_aie_unregister_error_cb(part->aie_dev);
 	ve2_aie_partition_teardown(part->aie_dev);
 	ve2_aie_partition_release(part->aie_dev);
 	bitmap_clear(mb->used_cols, part->start_col, part->num_col);
@@ -544,16 +567,26 @@ static int ve2_part_alloc(struct mailbox *mb, u32 start, u32 count,
 	}
 
 	ret = xa_insert(&mb->parts, part->id, part, GFP_KERNEL);
+	if (ret)
+		goto release;
+
+	ret = ve2_aie_register_error_cb(part->aie_dev, ve2_part_aie_error, part);
 	if (ret) {
-		ve2_aie_partition_release(part->aie_dev);
-		mutex_destroy(&part->sched_lock);
-		kfree(part);
-		return ret;
+		XDNA_ERR(mb->xdna, "partition 0x%x AIE error notification failed: %d",
+			 part->id, ret);
+		xa_erase(&mb->parts, part->id);
+		goto release;
 	}
 
 	bitmap_set(mb->used_cols, start, count);
 	*out = part;
 	return 0;
+
+release:
+	ve2_aie_partition_release(part->aie_dev);
+	mutex_destroy(&part->sched_lock);
+	kfree(part);
+	return ret;
 }
 
 static int ve2_op_create_partition(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
@@ -872,39 +905,86 @@ static void ve2_part_health_locked(struct ve2_part *part, u32 hw_ctx_id,
 			     FIELD_PREP(AIE4_APP_HEALTH_NUM_UC, col);
 }
 
-struct ve2_ctx_error_work {
+struct ve2_error_work {
 	struct work_struct		work;
 	struct aie_device		*aie;
-	struct aie4_async_ctx_error	err;
+	struct mailbox			*mb;
+	struct amdxdna_async_error	tile_err; /* zero err_code: no tile error */
+	bool				has_ctx_err;
+	struct aie4_async_ctx_error	ctx_err;
 };
 
 /* Runs off sched_lock: the handler takes dev_lock and destroys the context. */
-static void ve2_ctx_error_worker(struct work_struct *work)
+static void ve2_error_worker(struct work_struct *work)
 {
-	struct ve2_ctx_error_work *ew = container_of(work, struct ve2_ctx_error_work, work);
+	struct ve2_error_work *ew = container_of(work, struct ve2_error_work, work);
+	struct amdxdna_dev *xdna = ew->aie->xdna;
+	struct mailbox *mb = ew->mb;
 
-	aie4_handle_dev_event(ew->aie, AIE4_ASYNC_EVENT_TYPE_CTX_ERROR, &ew->err);
+	if (ew->tile_err.err_code) {
+		mutex_lock(&xdna->dev_lock);
+		mb->tile_err = ew->tile_err;
+		mb->tile_ctx_pending = ew->has_ctx_err;
+		mutex_unlock(&xdna->dev_lock);
+	}
+	if (ew->has_ctx_err)
+		aie4_handle_dev_event(ew->aie, AIE4_ASYNC_EVENT_TYPE_CTX_ERROR, &ew->ctx_err);
+	if (ew->tile_err.err_code && ew->has_ctx_err) {
+		/* The context error aie4 cached for this tile error is now done. */
+		mutex_lock(&xdna->dev_lock);
+		mb->tile_ctx_ts_us = ew->aie->last_async_err.ts_us;
+		mb->tile_ctx_pending = false;
+		mutex_unlock(&xdna->dev_lock);
+	}
 	kfree(ew);
 }
 
 /*
- * Queue a UC_CRITICAL_ERROR report for @ctx. Returns false if it could not be
- * queued. Caller holds part->sched_lock.
+ * Report the last AIE tile error instead of the context error that resetting
+ * the context raised for it. aie4 caches only the context error, whose error
+ * number is not a tile error, so userspace cannot decode it as one. Caller
+ * holds dev_lock. @last_ts_us is the time of aie4's last async error.
  */
-static bool ve2_part_post_ctx_error_locked(struct ve2_part *part, struct ve2_ctx *ctx)
+bool ve2_mbox_last_tile_error(struct mailbox *mb, u64 last_ts_us,
+			      struct amdxdna_async_error *err)
 {
-	struct ve2_ctx_error_work *ew;
+	if (!mb->tile_err.err_code)
+		return false;
+	if (!mb->tile_ctx_pending && last_ts_us > mb->tile_ctx_ts_us &&
+	    last_ts_us > mb->tile_err.ts_us)
+		return false;
+
+	*err = mb->tile_err;
+	return true;
+}
+
+/*
+ * Queue an error report. @tile_err, if given, becomes the last async error;
+ * @ctx, if given, is reported with @error_type, which resets it. Returns false
+ * if it could not be queued. Caller holds part->sched_lock.
+ */
+static bool ve2_part_post_error_locked(struct ve2_part *part, struct ve2_ctx *ctx,
+				       u32 error_type,
+				       const struct amdxdna_async_error *tile_err)
+{
+	struct ve2_error_work *ew;
 
 	ew = kzalloc_obj(*ew);
 	if (!ew)
 		return false;
 
 	ew->aie = to_aie_dev(part->xdna);
-	ew->err.ctx_id = ctx->id;
-	ew->err.error_type = AIE4_ASYNC_EVENT_CTX_ERR_UC_CRITICAL_ERROR;
-	ve2_part_health_locked(part, ctx->id, &ew->err.app_health_report);
+	ew->mb = part->mb;
+	if (tile_err)
+		ew->tile_err = *tile_err;
+	if (ctx) {
+		ew->has_ctx_err = true;
+		ew->ctx_err.ctx_id = ctx->id;
+		ew->ctx_err.error_type = error_type;
+		ve2_part_health_locked(part, ctx->id, &ew->ctx_err.app_health_report);
+	}
 
-	INIT_WORK(&ew->work, ve2_ctx_error_worker);
+	INIT_WORK(&ew->work, ve2_error_worker);
 	if (!amdxdna_async_events_queue_work(ew->aie, &ew->work)) {
 		kfree(ew);
 		return false;
@@ -933,13 +1013,90 @@ static bool ve2_part_check_fault_locked(struct ve2_part *part)
 
 	XDNA_ERR(part->xdna, "CERT fault on partition 0x%x, ctx %u, misc_status 0x%x",
 		 part->id, ctx->id, misc);
-	if (!ve2_part_post_ctx_error_locked(part, ctx)) {
+	if (!ve2_part_post_error_locked(part, ctx, AIE4_ASYNC_EVENT_CTX_ERR_UC_CRITICAL_ERROR,
+					NULL)) {
 		XDNA_ERR(part->xdna, "cannot report CERT fault of ctx %u", ctx->id);
 		return false;
 	}
 
 	ctx->faulted = true;
 	return true;
+}
+
+static_assert((u32)VE2_AIE_ERROR_SATURATION == AIE_ERROR_SATURATION);
+static_assert((u32)VE2_AIE_ERROR_FP == AIE_ERROR_FP);
+static_assert((u32)VE2_AIE_ERROR_STREAM == AIE_ERROR_STREAM);
+static_assert((u32)VE2_AIE_ERROR_ACCESS == AIE_ERROR_ACCESS);
+static_assert((u32)VE2_AIE_ERROR_BUS == AIE_ERROR_BUS);
+static_assert((u32)VE2_AIE_ERROR_INSTRUCTION == AIE_ERROR_INSTRUCTION);
+static_assert((u32)VE2_AIE_ERROR_ECC == AIE_ERROR_ECC);
+static_assert((u32)VE2_AIE_ERROR_LOCK == AIE_ERROR_LOCK);
+static_assert((u32)VE2_AIE_ERROR_DMA == AIE_ERROR_DMA);
+static_assert((u32)VE2_AIE_ERROR_MEM_PARITY == AIE_ERROR_MEM_PARITY);
+static_assert((u32)VE2_AIE_ERROR_MODULE_MEMORY == AIE_MEM_MOD);
+static_assert((u32)VE2_AIE_ERROR_MODULE_CORE == AIE_CORE_MOD);
+static_assert((u32)VE2_AIE_ERROR_MODULE_PL == AIE_PL_MOD);
+
+static bool ve2_part_take_aie_error(struct ve2_part *part)
+{
+	bool pending;
+
+	spin_lock_irq(&part->notify_lock);
+	pending = part->aie_error;
+	part->aie_error = false;
+	spin_unlock_irq(&part->notify_lock);
+	return pending;
+}
+
+/*
+ * Log the tile errors latched on @part and cache the last one as the last
+ * async error. CERT may never complete the command that ran into them, so the
+ * active context is reset as an AIE failure. Caller holds part->sched_lock.
+ */
+static void ve2_part_report_aie_error_locked(struct ve2_part *part)
+{
+	struct amdxdna_async_error tile_err = { };
+	struct amdxdna_dev *xdna = part->xdna;
+	struct ve2_ctx *ctx = part->active;
+	struct amdxdna_aie_err_decode d;
+	struct ve2_aie_errors *errs;
+	struct ve2_aie_error *err;
+	u32 i;
+
+	errs = ve2_aie_get_errors(part->aie_dev);
+	if (IS_ERR(errs)) {
+		XDNA_WARN(xdna, "partition 0x%x AIE errors read failed: %ld",
+			  part->id, PTR_ERR(errs));
+		return;
+	}
+
+	for (i = 0; i < errs->num_err; i++) {
+		err = &errs->errors[i];
+		amdxdna_aie_fill_decode(err->category, err->module, err->name, &d);
+		XDNA_ERR(xdna, "AIE error:");
+		XDNA_ERR(xdna, "\tTile location (Row, Column): (%u, %u)", err->row, err->col);
+		XDNA_ERR(xdna, "\tModule: %s", d.mod_str);
+		XDNA_ERR(xdna, "\tCategory: %s", d.cat_str);
+		XDNA_ERR(xdna, "\tEvent (ID): %s (%u)", d.event_str, err->error_id);
+		tile_err.err_code = AMDXDNA_ERROR_ENCODE(d.err_num, d.err_mod);
+		tile_err.ex_err_code = AMDXDNA_EXTRA_ERR_ENCODE(err->row, err->col);
+	}
+	ve2_aie_free_errors(errs);
+	if (!tile_err.err_code)
+		return;
+	tile_err.ts_us = ktime_to_us(ktime_get_real());
+
+	/* A context that already faulted keeps its first report. */
+	if (ctx && ctx->faulted)
+		ctx = NULL;
+	if (!ve2_part_post_error_locked(part, ctx, AIE4_ASYNC_EVENT_CTX_ERR_AIE_FAILURE,
+					&tile_err)) {
+		XDNA_ERR(xdna, "cannot report AIE error of partition 0x%x", part->id);
+		return;
+	}
+
+	if (ctx)
+		ctx->faulted = true;
 }
 
 static void ve2_part_scheduler(struct work_struct *work)
@@ -950,8 +1107,11 @@ static void ve2_part_scheduler(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&part->sched_lock);
-	if (part->torn_down || ve2_part_check_fault_locked(part) ||
-	    list_empty(&part->runq))
+	if (part->torn_down)
+		goto out;
+	if (ve2_part_take_aie_error(part))
+		ve2_part_report_aie_error_locked(part);
+	if (ve2_part_check_fault_locked(part) || list_empty(&part->runq))
 		goto out;
 
 	next = list_first_entry(&part->runq, struct ve2_ctx, run_node);
