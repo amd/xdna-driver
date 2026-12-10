@@ -341,12 +341,14 @@ static bool amdxdna_hmm_invalidate(struct mmu_interval_notifier *mni,
 		return false;
 
 	/*
-	 * abo->client is written under abo->lock (in amdxdna_gem_obj_open/close).
-	 * Hold abo->lock while reading client and taking srcu_read_lock so that
-	 * abo->client cannot be cleared between the read and the srcu lock.
-	 * Once srcu_read_lock is held, client cannot be destroyed
+	 * abo->client is written under abo->lock and notifier_lock (in
+	 * amdxdna_gem_obj_open/close). This snapshot, taken under abo->lock
+	 * together with srcu_read_lock so that abo->client cannot be cleared in
+	 * between, is only for waiting on the client's jobs below: once
+	 * srcu_read_lock is held, client cannot be destroyed
 	 * (amdxdna_hwctx_destroy_rcu calls synchronize_srcu which blocks until
-	 * all readers exit), so we can drop abo->lock.
+	 * all readers exit), so we can drop abo->lock. Whether to queue the BO is
+	 * decided under notifier_lock with abo->client read there.
 	 */
 	mutex_lock(&abo->lock);
 	client = abo->client;
@@ -370,8 +372,12 @@ static bool amdxdna_hmm_invalidate(struct mmu_interval_notifier *mni,
 			queue_work(xdna->notifier_wq, &abo->hmm_unreg_work);
 		}
 	} else {
-		if (client && list_empty(&abo->node))
-			list_add_tail(&abo->node, &client->bo_invalid_list);
+		/*
+		 * Read abo->client here, not the snapshot: the client the BO is
+		 * attached to now. A BO without one is queued when it is opened.
+		 */
+		if (abo->client && list_empty(&abo->node))
+			list_add_tail(&abo->node, &abo->client->bo_invalid_list);
 		abo->mem.map_invalid = true;
 		mapp->invalid = true;
 	}
@@ -613,19 +619,15 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 				      struct vm_area_struct *vma)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
-	struct amdxdna_client *client;
 	struct amdxdna_umap *mapp;
-	int srcu_idx;
 
-	mutex_lock(&abo->lock);
-	client = abo->client;
-	if (client)
-		srcu_idx = srcu_read_lock(&client->hwctx_srcu);
-	mutex_unlock(&abo->lock);
-
+	/*
+	 * abo->client cannot change, and so its client cannot go away, while
+	 * notifier_lock is held (see amdxdna_gem_obj_close()).
+	 */
 	down_write(&xdna->notifier_lock);
-	if (client && list_empty(&abo->node))
-		list_add_tail(&abo->node, &client->bo_invalid_list);
+	if (abo->client && list_empty(&abo->node))
+		list_add_tail(&abo->node, &abo->client->bo_invalid_list);
 	abo->mem.map_invalid = true;
 	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
 		if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
@@ -634,9 +636,6 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 		}
 	}
 	up_write(&xdna->notifier_lock);
-
-	if (client)
-		srcu_read_unlock(&client->hwctx_srcu, srcu_idx);
 }
 
 static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,
@@ -989,7 +988,18 @@ int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp)
 		}
 	}
 	abo->opened = true;
+	/*
+	 * Attached to the client here. abo->client changes under notifier_lock
+	 * too, so that the MMU notifier, which decides under notifier_lock
+	 * whether to queue the BO on its client, sees either no client, and
+	 * this queues the BO if the notifier marked it invalid, or the client,
+	 * and the notifier queues it.
+	 */
+	down_write(&xdna->notifier_lock);
 	abo->client = client;
+	if (abo->mem.map_invalid && list_empty(&abo->node))
+		list_add_tail(&abo->node, &client->bo_invalid_list);
+	up_write(&xdna->notifier_lock);
 	mutex_unlock(&abo->lock);
 
 	amdxdna_gem_add_bo_usage(client, abo);
@@ -998,13 +1008,22 @@ int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp)
 
 void amdxdna_gem_obj_close(struct drm_gem_object *gobj, struct drm_file *filp)
 {
+	struct amdxdna_dev *xdna = to_xdna_dev(gobj->dev);
 	struct amdxdna_gem_obj *abo = to_xdna_obj(gobj);
 	struct amdxdna_client *client;
 
-	/* Detach from the client when its only handle is closed. */
+	/*
+	 * Detach from the client when its only handle is closed, under
+	 * notifier_lock so that no notifier queues the BO on a client it no
+	 * longer belongs to. The client is freed only after all its handles are
+	 * closed, so a notifier never sees a freed client.
+	 */
 	mutex_lock(&abo->lock);
 	client = abo->client;
+	down_write(&xdna->notifier_lock);
 	abo->client = NULL;
+	list_del_init(&abo->node);
+	up_write(&xdna->notifier_lock);
 	mutex_unlock(&abo->lock);
 
 	amdxdna_gem_del_bo_usage(client, abo);
