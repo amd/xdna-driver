@@ -8,7 +8,8 @@
  * Probe uses a whole-device partition to load CERT and read its version. A
  * hardware context uses its own column-range partition: the handshake is
  * written at initialization, the lead uC is woken, a user event is the
- * doorbell, and user_event1 is the completion callback.
+ * doorbell, user_event1 is the completion callback, and the AIE error
+ * notification reports latched tile errors.
  */
 
 #include <linux/err.h>
@@ -172,4 +173,78 @@ int ve2_aie_priv_write(struct device *aie_dev, size_t offset, size_t size, void 
 	ret = aie_partition_write_privileged_mem(aie_dev, offset, size, buf);
 	/* Successful privileged writes return their byte count on this kernel. */
 	return ret < 0 ? ret : 0;
+}
+
+static_assert(AIE_ERROR_CATEGORY_SATURATION == VE2_AIE_ERROR_SATURATION);
+static_assert(AIE_ERROR_CATEGORY_FP == VE2_AIE_ERROR_FP);
+static_assert(AIE_ERROR_CATEGORY_STREAM == VE2_AIE_ERROR_STREAM);
+static_assert(AIE_ERROR_CATEGORY_ACCESS == VE2_AIE_ERROR_ACCESS);
+static_assert(AIE_ERROR_CATEGORY_BUS == VE2_AIE_ERROR_BUS);
+static_assert(AIE_ERROR_CATEGORY_INSTRUCTION == VE2_AIE_ERROR_INSTRUCTION);
+static_assert(AIE_ERROR_CATEGORY_ECC == VE2_AIE_ERROR_ECC);
+static_assert(AIE_ERROR_CATEGORY_LOCK == VE2_AIE_ERROR_LOCK);
+static_assert(AIE_ERROR_CATEGORY_DMA == VE2_AIE_ERROR_DMA);
+static_assert(AIE_ERROR_CATEGORY_MEM_PARITY == VE2_AIE_ERROR_MEM_PARITY);
+static_assert((u32)AIE_MEM_MOD == VE2_AIE_ERROR_MODULE_MEMORY);
+static_assert((u32)AIE_CORE_MOD == VE2_AIE_ERROR_MODULE_CORE);
+static_assert((u32)AIE_PL_MOD == VE2_AIE_ERROR_MODULE_PL);
+
+/*
+ * The AIE driver calls @cb from its error interrupt thread with its aperture
+ * lock held, and releasing a partition takes that lock, so @cb must not take a
+ * lock held across a partition request or release.
+ */
+int ve2_aie_register_error_cb(struct device *aie_dev, ve2_aie_error_cb_fn cb, void *priv)
+{
+	return aie_register_error_notification(aie_dev, cb, priv);
+}
+
+void ve2_aie_unregister_error_cb(struct device *aie_dev)
+{
+	aie_unregister_error_notification(aie_dev);
+}
+
+/*
+ * Snapshot every error latched on the partition. The AIE driver reports no
+ * errors as -EINVAL.
+ */
+struct ve2_aie_errors *ve2_aie_get_errors(struct device *aie_dev)
+{
+	struct aie_errors *aie_errs;
+	struct ve2_aie_errors *errs;
+	const char *name;
+	u32 i;
+
+	aie_errs = aie_get_errors(aie_dev);
+	if (IS_ERR(aie_errs))
+		return ERR_CAST(aie_errs);
+	if (!aie_errs)
+		return ERR_PTR(-ENODATA);
+
+	errs = kzalloc_flex(*errs, errors, aie_errs->num_err);
+	if (!errs) {
+		aie_free_errors(aie_errs);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	errs->num_err = aie_errs->num_err;
+	for (i = 0; i < errs->num_err; i++) {
+		struct aie_error *err = &aie_errs->errors[i];
+
+		name = aie_get_error_string(aie_errs, err);
+		errs->errors[i].category = err->category;
+		errs->errors[i].module = err->module;
+		errs->errors[i].error_id = err->error_id;
+		errs->errors[i].col = err->loc.col;
+		errs->errors[i].row = err->loc.row;
+		errs->errors[i].name = IS_ERR_OR_NULL(name) ? NULL : name;
+	}
+	aie_free_errors(aie_errs);
+
+	return errs;
+}
+
+void ve2_aie_free_errors(struct ve2_aie_errors *errs)
+{
+	kfree(errs);
 }

@@ -15,13 +15,15 @@
  * hooks here ring CERT through an AIE user event, and wake the aie4 cert_comp
  * from the AIE partition's completion callback.
  *
- * CERT faults reach aie4_handle_dev_event() through the mailbox.
+ * CERT faults and AIE tile errors reach aie4_handle_dev_event() through the
+ * mailbox.
  */
 
 #include <drm/drm_drv.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_managed.h>
 #include <linux/moduleparam.h>
+#include <linux/uaccess.h>
 #include <linux/xarray.h>
 
 #include "aie4.h"
@@ -277,6 +279,40 @@ static int ve2_resume(struct amdxdna_dev *xdna)
 	return ret;
 }
 
+/*
+ * The last async error query returns the AIE tile error behind a context
+ * error, since aie4 caches only the context error. Everything else is aie4's.
+ */
+static int ve2_get_array(struct amdxdna_client *client, struct amdxdna_drm_get_array *args)
+{
+	struct amdxdna_dev *xdna = client->xdna;
+	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
+	struct amdxdna_async_error err;
+	bool found;
+	int idx;
+
+	if (args->param != DRM_AMDXDNA_HW_LAST_ASYNC_ERR)
+		return aie4_get_array(client, args);
+
+	if (!args->num_element)
+		return -EINVAL;
+	if (!drm_dev_enter(&xdna->ddev, &idx))
+		return -ENODEV;
+
+	mutex_lock(&xdna->dev_lock);
+	found = ve2_mbox_last_tile_error(ndev->mbox, ndev->aie.last_async_err.ts_us, &err);
+	mutex_unlock(&xdna->dev_lock);
+	drm_dev_exit(idx);
+	if (!found)
+		return aie4_get_array(client, args);
+
+	args->num_element = 1;
+	args->element_size = min(args->element_size, sizeof(err));
+	if (copy_to_user(u64_to_user_ptr(args->buffer), &err, args->element_size))
+		return -EFAULT;
+	return 0;
+}
+
 const struct amdxdna_dev_ops ve2_ops = {
 	.init			= ve2_init,
 	.fini			= ve2_fini,
@@ -289,7 +325,7 @@ const struct amdxdna_dev_ops ve2_ops = {
 	.cmd_wait		= aie4_cmd_wait,
 	.get_aie_info		= aie4_get_info,
 	.set_aie_state		= aie4_set_state,
-	.get_array		= aie4_get_array,
+	.get_array		= ve2_get_array,
 	.resume			= ve2_resume,
 	.suspend		= ve2_suspend,
 	.runtime_resume		= ve2_resume,
