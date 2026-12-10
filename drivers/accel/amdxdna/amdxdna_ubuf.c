@@ -22,7 +22,7 @@
  *
  * A read-only mapping is not populated: the device may only read it, and its
  * pages are the application's to make present. Neither is a VM_PFNMAP/VM_IO
- * mapping, which neither get_user_pages() nor hmm_range_fault() can handle. That is how exporters map a
+ * mapping, which hmm_range_fault() cannot handle. That is how exporters map a
  * dma-buf (dma-heap system and cma, udmabuf, DRM GEM shmem): its memory has to
  * be imported as a BO from the dma-buf fd, not passed as a user pointer to its
  * mmap(). Pages such an exporter maps lazily stay missing until the CPU
@@ -53,29 +53,6 @@ unlock:
 	mmap_write_unlock(client->mm);
 
 	return ret;
-}
-
-/*
- * Write fault the range of @va_ent in, so that its pages are present and
- * writable, without changing their contents. get_user_pages() without a page
- * array only faults: it takes no reference and no pin. Unlike
- * hmm_range_fault(), it does not start over when the fault itself
- * invalidates the range (copy-on-write of a zero page, KSM or fork() page
- * fires the notifier), so a large range is faulted in in one pass.
- */
-static int amdxdna_ubuf_fault_in(struct amdxdna_drm_va_entry *va_ent)
-{
-	unsigned long npages = va_ent->len >> PAGE_SHIFT;
-	long ret;
-
-	mmap_read_lock(current->mm);
-	ret = get_user_pages(va_ent->vaddr, npages, FOLL_WRITE, NULL);
-	mmap_read_unlock(current->mm);
-	if (ret < 0)
-		return ret;
-
-	/* Stopped early: part of the range is gone or no longer writable. */
-	return ret == npages ? 0 : -EFAULT;
 }
 
 /*
@@ -208,14 +185,16 @@ struct amdxdna_gem_obj *amdxdna_alloc_ubuf_bo(struct amdxdna_client *client,
 		goto put_obj;
 
 	/*
-	 * Write fault a writable range in, after its notifier is registered so
-	 * that any later change is seen. A failure (out of memory, the range
-	 * unmapped or made read-only meanwhile, SIGBUS, poisoned page, fatal
-	 * signal) means the device cannot use the buffer as registered, so
-	 * fail the BO.
+	 * Write fault a writable range in with hmm_range_fault(), the way a
+	 * submit faults an invalidated range in, after its notifier is
+	 * registered so that any later change is seen. The range ends up
+	 * valid, unless it changes after the fault. A failure (out of memory,
+	 * the range unmapped or made read-only meanwhile, SIGBUS, poisoned page,
+	 * fatal signal) means the device cannot use the buffer as registered,
+	 * so fail the BO.
 	 */
 	if (populate) {
-		ret = amdxdna_ubuf_fault_in(va_ent);
+		ret = amdxdna_hmm_populate(abo);
 		if (ret) {
 			XDNA_DBG(xdna, "Populate user buffer 0x%llx len 0x%llx failed, ret %ld",
 				 va_ent->vaddr, va_ent->len, ret);
