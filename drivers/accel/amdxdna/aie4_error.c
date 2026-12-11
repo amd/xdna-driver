@@ -538,6 +538,9 @@ static const struct aie_error_event aie4_mem_tile_error_events[] = {
 };
 
 /*
+ * Error events of the AIE4 array (npu3 family). The aie2ps array (npu12, VE2)
+ * has its own numbering, see aie2ps_async_error_desc below.
+ *
  * core and mem both point at the combined table because AIE4 merges the
  * core-tile core and mem module error broadcast switch.
  */
@@ -547,6 +550,114 @@ const struct aie_async_error_desc aie4_async_error_desc = {
 		.core		= aie4_core_mem_error_events,
 		.mem_tile	= aie4_mem_tile_error_events,
 		.mem		= aie4_core_mem_error_events,
+	},
+	.max_status_code	= MAX_AIE4_MSG_STATUS_CODE,
+};
+
+/*
+ * Error events of the aie2ps array (npu12, VE2). It numbers its events
+ * differently from the AIE4 array above. The firmware reports the raw event id
+ * with the module and tile, so these tables set the category. Core and mem are
+ * separate modules here, each with its own numbering.
+ */
+
+/* aie2ps shim (PL) module error events. */
+static const struct aie_error_event aie2ps_shim_tile_error_events[] = {
+	AIE_ERROR_EVENT(114U, AIE_ERROR_BUS, "AXI-MM slave tile error"),
+	AIE_ERROR_EVENT(115U, AIE_ERROR_STREAM, "Control packet error"),
+	AIE_ERROR_EVENT(116U, AIE_ERROR_STREAM, "Stream switch port parity error"),
+	AIE_ERROR_EVENT(117U, AIE_ERROR_BUS, "AXI-MM decode NSU error"),
+	AIE_ERROR_EVENT(118U, AIE_ERROR_BUS, "AXI-MM slave NSU error"),
+	AIE_ERROR_EVENT(119U, AIE_ERROR_BUS, "AXI-MM unsupported traffic"),
+	AIE_ERROR_EVENT(120U, AIE_ERROR_BUS, "AXI-MM unsecure access in secure mode"),
+	AIE_ERROR_EVENT(121U, AIE_ERROR_BUS, "AXI-MM byte strobe error"),
+	AIE_ERROR_EVENT(122U, AIE_ERROR_DMA, "NoC 0 DMA S2MM error"),
+	AIE_ERROR_EVENT(123U, AIE_ERROR_DMA, "NoC 1 DMA S2MM error"),
+	AIE_ERROR_EVENT(124U, AIE_ERROR_DMA, "NoC 0 DMA MM2S error"),
+	AIE_ERROR_EVENT(125U, AIE_ERROR_DMA, "NoC 1 DMA MM2S error"),
+	AIE_ERROR_EVENT(126U, AIE_ERROR_LOCK, "NoC 0 lock error"),
+	AIE_ERROR_EVENT(127U, AIE_ERROR_LOCK, "NoC 1 lock error"),
+	AIE_ERROR_EVENT(128U, AIE_ERROR_DMA, "NoC 0 DMA task token stall"),
+	AIE_ERROR_EVENT(129U, AIE_ERROR_DMA, "NoC 1 DMA task token stall"),
+	AIE_ERROR_EVENT(130U, AIE_ERROR_DMA, "NoC 0 DMA HW error"),
+	AIE_ERROR_EVENT(131U, AIE_ERROR_DMA, "NoC 1 DMA HW error"),
+	{ }
+};
+
+/* aie2ps core module error events. */
+static const struct aie_error_event aie2ps_core_error_events[] = {
+	AIE_ERROR_EVENT(48U, AIE_ERROR_SATURATION, "SRS overflow"),
+	AIE_ERROR_EVENT(49U, AIE_ERROR_SATURATION, "UPS overflow"),
+	AIE_ERROR_EVENT(50U, AIE_ERROR_FP, "FP huge"),
+	AIE_ERROR_EVENT(51U, AIE_ERROR_FP, "Integer to FP zero"),
+	AIE_ERROR_EVENT(52U, AIE_ERROR_FP, "FP invalid"),
+	AIE_ERROR_EVENT(53U, AIE_ERROR_FP, "FP infinity"),
+	AIE_ERROR_EVENT(54U, AIE_ERROR_INSTRUCTION, "Reserved"),
+	AIE_ERROR_EVENT(55U, AIE_ERROR_ACCESS, "PM register access failure"),
+	AIE_ERROR_EVENT(56U, AIE_ERROR_STREAM, "Stream packet parity error"),
+	AIE_ERROR_EVENT(57U, AIE_ERROR_STREAM, "Control packet error"),
+	AIE_ERROR_EVENT(58U, AIE_ERROR_BUS, "AXI-MM slave error"),
+	AIE_ERROR_EVENT(59U, AIE_ERROR_INSTRUCTION, "Instruction decompression error"),
+	AIE_ERROR_EVENT(60U, AIE_ERROR_ACCESS, "DM address out of range"),
+	AIE_ERROR_EVENT(61U, AIE_ERROR_ECC, "PM ECC error scrub corrected"),
+	AIE_ERROR_EVENT(62U, AIE_ERROR_ECC, "PM ECC error scrub 2bit"),
+	AIE_ERROR_EVENT(63U, AIE_ERROR_ECC, "PM ECC error 1bit"),
+	AIE_ERROR_EVENT(64U, AIE_ERROR_ECC, "PM ECC error 2bit"),
+	AIE_ERROR_EVENT(65U, AIE_ERROR_ACCESS, "PM address out of range"),
+	AIE_ERROR_EVENT(66U, AIE_ERROR_ACCESS, "DM access to unavailable"),
+	AIE_ERROR_EVENT(67U, AIE_ERROR_LOCK, "Lock access to unavailable"),
+	AIE_ERROR_EVENT(68U, AIE_ERROR_INSTRUCTION, "Instruction warning"),
+	AIE_ERROR_EVENT(69U, AIE_ERROR_INSTRUCTION, "Instruction error"),
+	AIE_ERROR_EVENT(70U, AIE_ERROR_INSTRUCTION, "Sparsity overflow"),
+	AIE_ERROR_EVENT(71U, AIE_ERROR_STREAM, "Stream switch port parity error"),
+	AIE_ERROR_EVENT(72U, AIE_ERROR_BUS, "Processor bus error"),
+	{ }
+};
+
+/* aie2ps mem module (core tile data memory) error events. */
+static const struct aie_error_event aie2ps_mem_error_events[] = {
+	AIE_ERROR_EVENT(87U, AIE_ERROR_ECC, "DM ECC error scrub corrected"),
+	AIE_ERROR_EVENT(88U, AIE_ERROR_ECC, "DM ECC error scrub 2bit"),
+	AIE_ERROR_EVENT(89U, AIE_ERROR_ECC, "DM ECC error 1bit"),
+	AIE_ERROR_EVENT(90U, AIE_ERROR_ECC, "DM ECC error 2bit"),
+	AIE_ERROR_EVENT(91U, AIE_ERROR_MEM_PARITY, "DM parity error bank 2"),
+	AIE_ERROR_EVENT(92U, AIE_ERROR_MEM_PARITY, "DM parity error bank 3"),
+	AIE_ERROR_EVENT(93U, AIE_ERROR_MEM_PARITY, "DM parity error bank 4"),
+	AIE_ERROR_EVENT(94U, AIE_ERROR_MEM_PARITY, "DM parity error bank 5"),
+	AIE_ERROR_EVENT(95U, AIE_ERROR_MEM_PARITY, "DM parity error bank 6"),
+	AIE_ERROR_EVENT(96U, AIE_ERROR_MEM_PARITY, "DM parity error bank 7"),
+	AIE_ERROR_EVENT(97U, AIE_ERROR_DMA, "DMA S2MM 0 error"),
+	AIE_ERROR_EVENT(98U, AIE_ERROR_DMA, "DMA S2MM 1 error"),
+	AIE_ERROR_EVENT(99U, AIE_ERROR_DMA, "DMA MM2S 0 error"),
+	AIE_ERROR_EVENT(100U, AIE_ERROR_DMA, "DMA MM2S 1 error"),
+	AIE_ERROR_EVENT(101U, AIE_ERROR_LOCK, "Lock error"),
+	AIE_ERROR_EVENT(102U, AIE_ERROR_DMA, "DMA task token stall"),
+	{ }
+};
+
+/* aie2ps mem tile module error events. */
+static const struct aie_error_event aie2ps_mem_tile_error_events[] = {
+	AIE_ERROR_EVENT(129U, AIE_ERROR_ECC, "DM ECC error scrub corrected"),
+	AIE_ERROR_EVENT(130U, AIE_ERROR_ECC, "DM ECC error scrub 2bit"),
+	AIE_ERROR_EVENT(131U, AIE_ERROR_ECC, "DM ECC error 1bit"),
+	AIE_ERROR_EVENT(132U, AIE_ERROR_ECC, "DM ECC error 2bit"),
+	AIE_ERROR_EVENT(133U, AIE_ERROR_DMA, "DMA S2MM error"),
+	AIE_ERROR_EVENT(134U, AIE_ERROR_DMA, "DMA MM2S error"),
+	AIE_ERROR_EVENT(135U, AIE_ERROR_STREAM, "Stream switch port parity error"),
+	AIE_ERROR_EVENT(136U, AIE_ERROR_STREAM, "Stream packet parity error"),
+	AIE_ERROR_EVENT(137U, AIE_ERROR_STREAM, "Control packet error"),
+	AIE_ERROR_EVENT(138U, AIE_ERROR_BUS, "AXI-MM slave error"),
+	AIE_ERROR_EVENT(139U, AIE_ERROR_LOCK, "Lock error"),
+	AIE_ERROR_EVENT(140U, AIE_ERROR_DMA, "DMA task token stall"),
+	{ }
+};
+
+const struct aie_async_error_desc aie2ps_async_error_desc = {
+	.luts			= {
+		.shim		= aie2ps_shim_tile_error_events,
+		.core		= aie2ps_core_error_events,
+		.mem_tile	= aie2ps_mem_tile_error_events,
+		.mem		= aie2ps_mem_error_events,
 	},
 	.max_status_code	= MAX_AIE4_MSG_STATUS_CODE,
 };

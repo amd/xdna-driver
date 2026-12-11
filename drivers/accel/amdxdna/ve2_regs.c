@@ -49,5 +49,5 @@ const struct amdxdna_dev_info dev_ve2_info = {
 	.hsa_level2_indirect	= true,
 	.fw_feature_tbl		= ve2_fw_feature_table,
 	.cert_feature_tbl	= ve2_cert_feature_table,
-	.async_error		= &aie4_async_error_desc,
+	.async_error		= &aie2ps_async_error_desc,
 };
