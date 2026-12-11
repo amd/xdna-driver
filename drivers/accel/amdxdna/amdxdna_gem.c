@@ -1792,7 +1792,49 @@ static void amdxdna_hmm_flush_range(struct hmm_range *range)
 		drm_clflush_pages(pages, n);
 }
 
-static int amdxdna_populate_range(struct amdxdna_gem_obj *abo)
+/*
+ * Pages faulted in per hmm_range_fault() call. Breaking copy-on-write on a
+ * page (zero page, fork(), KSM) replaces its PTE, which fires this range's own
+ * notifier and makes hmm_range_fault() return -EBUSY; it is retried from the
+ * start of its range. hmm_range_fault() faults up to the end of the page table
+ * (2 MB) before it checks the notifier, so a large range faulted in one call
+ * would be walked again from its start for every 2 MB of such pages; in
+ * chunks, only the chunk is walked again.
+ */
+#define AMDXDNA_HMM_FAULT_PAGES	32
+
+/*
+ * Fault the range of @mapp in chunk by chunk. Called with mapp->lock held,
+ * which keeps mapp->range and its hmm_pfns to this caller.
+ */
+static int amdxdna_hmm_fault_chunks(struct amdxdna_umap *mapp, struct mm_struct *mm)
+{
+	unsigned long start = mapp->range.start, end = mapp->range.end;
+	struct hmm_range r = {
+		.notifier = &mapp->notifier,
+		.default_flags = mapp->range.default_flags,
+	};
+	unsigned long addr;
+	int ret;
+
+	for (addr = start; addr < end; addr = r.end) {
+		r.start = addr;
+		r.end = min(addr + (AMDXDNA_HMM_FAULT_PAGES << PAGE_SHIFT), end);
+		r.hmm_pfns = mapp->range.hmm_pfns + ((addr - start) >> PAGE_SHIFT);
+		do {
+			r.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
+			mmap_read_lock(mm);
+			ret = hmm_range_fault(&r);
+			mmap_read_unlock(mm);
+		} while (ret == -EBUSY);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int amdxdna_populate_range(struct amdxdna_gem_obj *abo, bool flush)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
 	struct amdxdna_umap *mapp;
@@ -1825,18 +1867,18 @@ again:
 	}
 
 	mutex_lock(&mapp->lock);
+	/*
+	 * Sequence of the whole range, checked under notifier_lock once all
+	 * chunks are in, before the range is flushed and marked valid: an
+	 * invalidation anywhere in the range during the pass makes the check
+	 * fail, and the range is faulted in again. Copy-on-write broken by the
+	 * first pass fails the check once; the second pass finds every page
+	 * private and writable, so it replaces nothing.
+	 */
 	mapp->range.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
-	mmap_read_lock(mm);
-	ret = hmm_range_fault(&mapp->range);
-	mmap_read_unlock(mm);
+	ret = amdxdna_hmm_fault_chunks(mapp, mm);
 	if (ret) {
 		mutex_unlock(&mapp->lock);
-		if (ret == -EBUSY) {
-			amdxdna_umap_put(mapp);
-			mmput(mm);
-			goto again;
-		}
-
 		goto put_mm;
 	}
 
@@ -1866,7 +1908,8 @@ again:
 		goto again;
 	}
 	/* No invalidation since the fault: the pages are still in the range. */
-	amdxdna_hmm_flush_range(&mapp->range);
+	if (flush)
+		amdxdna_hmm_flush_range(&mapp->range);
 	mapp->invalid = false;
 	up_write(&xdna->notifier_lock);
 	mutex_unlock(&mapp->lock);
@@ -1878,6 +1921,30 @@ put_mm:
 	amdxdna_umap_put(mapp);
 	mmput(mm);
 	return ret;
+}
+
+/*
+ * Fault every range of @abo in now, as the next submit would, so that the
+ * device finds present pages with the access the range asks for. The caller
+ * must not hold mmap_lock.
+ *
+ * The pages are not flushed: this runs before the application hands the BO to
+ * the device, and it syncs the BO before using it (the shim flushes a new BO
+ * right after creating it), which writes back what the kernel zeroed or copied
+ * here too. A refault at submit is different: the pages changed after the
+ * application's last sync, so amdxdna_client_populate_ranges() flushes them.
+ */
+int amdxdna_hmm_populate(struct amdxdna_gem_obj *abo)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	struct amdxdna_umap *mapp;
+
+	down_write(&xdna->notifier_lock);
+	list_for_each_entry(mapp, &abo->mem.umap_list, node)
+		mapp->invalid = true;
+	up_write(&xdna->notifier_lock);
+
+	return amdxdna_populate_range(abo, false);
 }
 
 int amdxdna_client_populate_ranges(struct amdxdna_client *client)
@@ -1901,7 +1968,7 @@ int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 		if (!abo)
 			break;
 
-		ret = amdxdna_populate_range(abo);
+		ret = amdxdna_populate_range(abo, true);
 		if (!ret) {
 			down_write(&xdna->notifier_lock);
 			/* Re-check: notifier may have re-fired and re-added the
