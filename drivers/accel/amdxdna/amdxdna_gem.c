@@ -275,7 +275,10 @@ void *amdxdna_gem_vmap(struct amdxdna_gem_obj *abo)
 	void *kva = amdxdna_gem_vmap_try(abo);
 
 	if (IS_ERR(kva)) {
-		XDNA_ERR(xdna, "Vmap bo failed, ret %ld", PTR_ERR(kva));
+		if (PTR_ERR(kva) == -EOPNOTSUPP)
+			XDNA_DBG(xdna, "Vmap bo is not supported");
+		else
+			XDNA_ERR(xdna, "Vmap bo failed, ret %ld", PTR_ERR(kva));
 		return NULL;
 	}
 	return kva;
@@ -338,12 +341,14 @@ static bool amdxdna_hmm_invalidate(struct mmu_interval_notifier *mni,
 		return false;
 
 	/*
-	 * abo->client is written under abo->lock (in amdxdna_gem_obj_open/close).
-	 * Hold abo->lock while reading client and taking srcu_read_lock so that
-	 * abo->client cannot be cleared between the read and the srcu lock.
-	 * Once srcu_read_lock is held, client cannot be destroyed
+	 * abo->client is written under abo->lock and notifier_lock (in
+	 * amdxdna_gem_obj_open/close). This snapshot, taken under abo->lock
+	 * together with srcu_read_lock so that abo->client cannot be cleared in
+	 * between, is only for waiting on the client's jobs below: once
+	 * srcu_read_lock is held, client cannot be destroyed
 	 * (amdxdna_hwctx_destroy_rcu calls synchronize_srcu which blocks until
-	 * all readers exit), so we can drop abo->lock.
+	 * all readers exit), so we can drop abo->lock. Whether to queue the BO is
+	 * decided under notifier_lock with abo->client read there.
 	 */
 	mutex_lock(&abo->lock);
 	client = abo->client;
@@ -367,8 +372,12 @@ static bool amdxdna_hmm_invalidate(struct mmu_interval_notifier *mni,
 			queue_work(xdna->notifier_wq, &abo->hmm_unreg_work);
 		}
 	} else {
-		if (client && list_empty(&abo->node))
-			list_add_tail(&abo->node, &client->bo_invalid_list);
+		/*
+		 * Read abo->client here, not the snapshot: the client the BO is
+		 * attached to now. A BO without one is queued when it is opened.
+		 */
+		if (abo->client && list_empty(&abo->node))
+			list_add_tail(&abo->node, &abo->client->bo_invalid_list);
 		abo->mem.map_invalid = true;
 		mapp->invalid = true;
 	}
@@ -449,6 +458,7 @@ static void amdxdna_umap_release(struct kref *ref)
 	struct amdxdna_umap *mapp = container_of(ref, struct amdxdna_umap, refcnt);
 
 	mmu_interval_notifier_remove(&mapp->notifier);
+	mutex_destroy(&mapp->lock);
 	kvfree(mapp->range.hmm_pfns);
 	kfree(mapp);
 }
@@ -468,7 +478,7 @@ static void amdxdna_hmm_unreg_work(struct work_struct *work)
 
 int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 			 struct mm_struct *mm,
-			 unsigned long addr, unsigned long len)
+			 unsigned long addr, unsigned long len, bool writable)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
 	struct amdxdna_umap *mapp;
@@ -515,9 +525,20 @@ int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 	mapp->range.notifier = &mapp->notifier;
 	mapp->range.start = addr;
 	mapp->range.end = addr + len;
+	/*
+	 * Access permissions are fixed at registration time. Changing them later
+	 * with mprotect() is not supported: the range keeps requesting the
+	 * original permissions, so the application may see a fault failure
+	 * or an IOMMU fault. @writable comes from the caller's VMA: the mmap()
+	 * path runs before its VMA is linked into the mm, where vma_lookup()
+	 * would not find it.
+	 */
 	mapp->range.default_flags = HMM_PFN_REQ_FAULT;
+	if (writable)
+		mapp->range.default_flags |= HMM_PFN_REQ_WRITE;
 	mapp->abo = abo;
 	kref_init(&mapp->refcnt);
+	mutex_init(&mapp->lock);
 
 	down_write(&xdna->notifier_lock);
 	if (list_empty(&abo->mem.umap_list))
@@ -590,23 +611,23 @@ static void amdxdna_gem_dev_obj_free(struct drm_gem_object *gobj)
 	amdxdna_gem_destroy_obj(abo);
 }
 
+/*
+ * Mark the umap covering @vma invalid and queue @abo so the next submit faults
+ * the range in.
+ */
 static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 				      struct vm_area_struct *vma)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
-	struct amdxdna_client *client;
 	struct amdxdna_umap *mapp;
-	int srcu_idx;
 
-	mutex_lock(&abo->lock);
-	client = abo->client;
-	if (client)
-		srcu_idx = srcu_read_lock(&client->hwctx_srcu);
-	mutex_unlock(&abo->lock);
-
+	/*
+	 * abo->client cannot change, and so its client cannot go away, while
+	 * notifier_lock is held (see amdxdna_gem_obj_close()).
+	 */
 	down_write(&xdna->notifier_lock);
-	if (client && list_empty(&abo->node))
-		list_add_tail(&abo->node, &client->bo_invalid_list);
+	if (abo->client && list_empty(&abo->node))
+		list_add_tail(&abo->node, &abo->client->bo_invalid_list);
 	abo->mem.map_invalid = true;
 	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
 		if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
@@ -615,9 +636,6 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 		}
 	}
 	up_write(&xdna->notifier_lock);
-
-	if (client)
-		srcu_read_unlock(&client->hwctx_srcu, srcu_idx);
 }
 
 static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,
@@ -680,7 +698,8 @@ static int amdxdna_gem_obj_mmap(struct drm_gem_object *gobj,
 		 drm_vma_node_offset_addr(&gobj->vma_node), abo->type,
 		 vma->vm_start, gobj->size);
 
-	ret = amdxdna_hmm_register(abo, vma->vm_mm, vma->vm_start, vma->vm_end - vma->vm_start);
+	ret = amdxdna_hmm_register(abo, vma->vm_mm, vma->vm_start, vma->vm_end - vma->vm_start,
+				   vma->vm_flags & VM_WRITE);
 	if (ret)
 		return ret;
 
@@ -969,7 +988,18 @@ int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp)
 		}
 	}
 	abo->opened = true;
+	/*
+	 * Attached to the client here. abo->client changes under notifier_lock
+	 * too, so that the MMU notifier, which decides under notifier_lock
+	 * whether to queue the BO on its client, sees either no client, and
+	 * this queues the BO if the notifier marked it invalid, or the client,
+	 * and the notifier queues it.
+	 */
+	down_write(&xdna->notifier_lock);
 	abo->client = client;
+	if (abo->mem.map_invalid && list_empty(&abo->node))
+		list_add_tail(&abo->node, &client->bo_invalid_list);
+	up_write(&xdna->notifier_lock);
 	mutex_unlock(&abo->lock);
 
 	amdxdna_gem_add_bo_usage(client, abo);
@@ -978,13 +1008,22 @@ int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp)
 
 void amdxdna_gem_obj_close(struct drm_gem_object *gobj, struct drm_file *filp)
 {
+	struct amdxdna_dev *xdna = to_xdna_dev(gobj->dev);
 	struct amdxdna_gem_obj *abo = to_xdna_obj(gobj);
 	struct amdxdna_client *client;
 
-	/* Detach from the client when its only handle is closed. */
+	/*
+	 * Detach from the client when its only handle is closed, under
+	 * notifier_lock so that no notifier queues the BO on a client it no
+	 * longer belongs to. The client is freed only after all its handles are
+	 * closed, so a notifier never sees a freed client.
+	 */
 	mutex_lock(&abo->lock);
 	client = abo->client;
+	down_write(&xdna->notifier_lock);
 	abo->client = NULL;
+	list_del_init(&abo->node);
+	up_write(&xdna->notifier_lock);
 	mutex_unlock(&abo->lock);
 
 	amdxdna_gem_del_bo_usage(client, abo);
@@ -1163,6 +1202,9 @@ amdxdna_gem_create_ubuf_object(struct drm_device *dev,
 	struct amdxdna_gem_obj *abo;
 	struct drm_gem_object *gobj;
 	struct dma_buf *dma_buf;
+
+	if (args->type == AMDXDNA_BO_DEV_HEAP || args->type == AMDXDNA_BO_CMD)
+		return ERR_PTR(-EOPNOTSUPP);
 
 	if (copy_from_user(&va_tbl, u64_to_user_ptr(args->vaddr), sizeof(va_tbl))) {
 		XDNA_DBG(xdna, "Access va table failed");
@@ -1529,40 +1571,14 @@ struct amdxdna_gem_obj *amdxdna_gem_get_obj(struct amdxdna_client *client,
 
 struct sg_table *amdxdna_gem_get_sgt(struct amdxdna_gem_obj *abo)
 {
-	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
-	struct sg_table *sg;
-	int ret;
-
 	if (!is_private_bo(abo))
 		return drm_gem_shmem_get_pages_sgt(&abo->base);
 
+	/* A carveout BO keeps its table; other private BOs have none. */
 	if (abo->mem.sgt)
 		return abo->mem.sgt;
 
-	if (!abo->mem.nr_pages || abo->mem.nr_pages > UINT_MAX)
-		return ERR_PTR(-EINVAL);
-
-	sg = kzalloc_obj(*sg);
-	if (!sg)
-		return ERR_PTR(-ENOMEM);
-
-	ret = sg_alloc_table_from_pages(sg, abo->mem.pages, abo->mem.nr_pages,
-					0, abo->mem.size, GFP_KERNEL);
-	if (ret)
-		goto free_sg;
-
-	ret = dma_map_sgtable(xdna->ddev.dev, sg, DMA_BIDIRECTIONAL, 0);
-	if (ret)
-		goto free_sgt;
-
-	abo->mem.sgt = sg;
-	return sg;
-
-free_sgt:
-	sg_free_table(sg);
-free_sg:
-	kfree(sg);
-	return ERR_PTR(ret);
+	return ERR_PTR(-EINVAL);
 }
 
 int amdxdna_drm_get_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
@@ -1586,9 +1602,9 @@ int amdxdna_drm_get_bo_info_ioctl(struct drm_device *dev, void *data, struct drm
 	args->vaddr = amdxdna_gem_uva(abo);
 	args->xdna_addr = amdxdna_gem_dev_addr(abo);
 
-	if (abo->type != AMDXDNA_BO_DEV)
-		args->map_offset = drm_vma_node_offset_addr(&gobj->vma_node);
-	else
+	/* A ubuf is never mmapped through the device, so it has no offset. */
+	args->map_offset = drm_vma_node_offset_addr(&gobj->vma_node);
+	if (abo->type == AMDXDNA_BO_DEV || !args->map_offset)
 		args->map_offset = AMDXDNA_INVALID_ADDR;
 
 	XDNA_DBG(xdna, "BO hdl %d map_offset 0x%llx vaddr 0x%llx xdna_addr 0x%llx",
@@ -1628,8 +1644,6 @@ static int amdxdna_flush_bo(struct amdxdna_gem_obj *abo, u64 offset, u64 size)
 		drm_clflush_sg(abo->base.sgt);
 	else if (abo->base.pages)
 		drm_clflush_pages(&abo->base.pages[first], nr_pages);
-	else if (abo->mem.pages)
-		drm_clflush_pages(&abo->mem.pages[first], nr_pages);
 	else
 		return -EINVAL;
 
@@ -1693,7 +1707,7 @@ int amdxdna_drm_sync_bo_ioctl(struct drm_device *dev,
 		amdxdna_gem_unpin(abo);
 
 		if (ret) {
-			drm_WARN(&xdna->ddev, 1, "Can not get flush memory");
+			XDNA_DBG(xdna, "Flush BO %d failed, ret %d", args->handle, ret);
 			goto put_obj;
 		}
 	}
@@ -1759,7 +1773,87 @@ int amdxdna_drm_get_bo_usage(struct drm_device *dev, struct amdxdna_drm_get_arra
 	return 0;
 }
 
-static int amdxdna_populate_range(struct amdxdna_gem_obj *abo)
+/*
+ * The NPU does not snoop the CPU caches (aie2). Pages hmm_range_fault() has just
+ * put in the range may have been written by the kernel with the CPU: zeroed for
+ * a new anonymous page, copied to break copy-on-write after fork(), migrated,
+ * collapsed into a huge page, or decompressed on swap-in. Their data can still
+ * sit in dirty cache lines, so the device would read stale memory, and a later
+ * flush by user space would write those lines over the device's results. Write
+ * them back before the device uses the pages. User space cannot do it: the
+ * pages are replaced behind its back, after its last sync.
+ *
+ * The pages are the ones hmm_range_fault() stored in @range->hmm_pfns, which
+ * holds no reference on them. They stay in the range, and so cannot be freed,
+ * only as long as no invalidation runs: amdxdna_hmm_invalidate() takes
+ * notifier_lock for writing before any of them is unmapped. So the caller
+ * holds notifier_lock and has checked with mmu_interval_read_retry() that the
+ * range was not invalidated since the fault.
+ */
+static void amdxdna_hmm_flush_range(struct hmm_range *range)
+{
+	unsigned long i, npages = (range->end - range->start) >> PAGE_SHIFT;
+	struct page *pages[32];
+	int n = 0;
+
+	if (!IS_ENABLED(CONFIG_X86))
+		return;
+
+	/* hmm_range_fault() succeeded with HMM_PFN_REQ_FAULT: every entry is a page. */
+	for (i = 0; i < npages; i++) {
+		pages[n++] = hmm_pfn_to_page(range->hmm_pfns[i]);
+		if (n == ARRAY_SIZE(pages)) {
+			drm_clflush_pages(pages, n);
+			n = 0;
+		}
+	}
+	if (n)
+		drm_clflush_pages(pages, n);
+}
+
+/*
+ * Pages faulted in per hmm_range_fault() call. Breaking copy-on-write on a
+ * page (zero page, fork(), KSM) replaces its PTE, which fires this range's own
+ * notifier and makes hmm_range_fault() return -EBUSY; it is retried from the
+ * start of its range. hmm_range_fault() faults up to the end of the page table
+ * (2 MB) before it checks the notifier, so a large range faulted in one call
+ * would be walked again from its start for every 2 MB of such pages; in
+ * chunks, only the chunk is walked again.
+ */
+#define AMDXDNA_HMM_FAULT_PAGES	32
+
+/*
+ * Fault the range of @mapp in chunk by chunk. Called with mapp->lock held,
+ * which keeps mapp->range and its hmm_pfns to this caller.
+ */
+static int amdxdna_hmm_fault_chunks(struct amdxdna_umap *mapp, struct mm_struct *mm)
+{
+	unsigned long start = mapp->range.start, end = mapp->range.end;
+	struct hmm_range r = {
+		.notifier = &mapp->notifier,
+		.default_flags = mapp->range.default_flags,
+	};
+	unsigned long addr;
+	int ret;
+
+	for (addr = start; addr < end; addr = r.end) {
+		r.start = addr;
+		r.end = min(addr + (AMDXDNA_HMM_FAULT_PAGES << PAGE_SHIFT), end);
+		r.hmm_pfns = mapp->range.hmm_pfns + ((addr - start) >> PAGE_SHIFT);
+		do {
+			r.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
+			mmap_read_lock(mm);
+			ret = hmm_range_fault(&r);
+			mmap_read_unlock(mm);
+		} while (ret == -EBUSY);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int amdxdna_populate_range(struct amdxdna_gem_obj *abo, bool flush)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
 	struct amdxdna_umap *mapp;
@@ -1791,17 +1885,19 @@ again:
 		return -EFAULT;
 	}
 
+	mutex_lock(&mapp->lock);
+	/*
+	 * Sequence of the whole range, checked under notifier_lock once all
+	 * chunks are in, before the range is flushed and marked valid: an
+	 * invalidation anywhere in the range during the pass makes the check
+	 * fail, and the range is faulted in again. Copy-on-write broken by the
+	 * first pass fails the check once; the second pass finds every page
+	 * private and writable, so it replaces nothing.
+	 */
 	mapp->range.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
-	mmap_read_lock(mm);
-	ret = hmm_range_fault(&mapp->range);
-	mmap_read_unlock(mm);
+	ret = amdxdna_hmm_fault_chunks(mapp, mm);
 	if (ret) {
-		if (ret == -EBUSY) {
-			amdxdna_umap_put(mapp);
-			mmput(mm);
-			goto again;
-		}
-
+		mutex_unlock(&mapp->lock);
 		goto put_mm;
 	}
 
@@ -1825,12 +1921,17 @@ again:
 	down_write(&xdna->notifier_lock);
 	if (mmu_interval_read_retry(&mapp->notifier, mapp->range.notifier_seq)) {
 		up_write(&xdna->notifier_lock);
+		mutex_unlock(&mapp->lock);
 		amdxdna_umap_put(mapp);
 		mmput(mm);
 		goto again;
 	}
+	/* No invalidation since the fault: the pages are still in the range. */
+	if (flush)
+		amdxdna_hmm_flush_range(&mapp->range);
 	mapp->invalid = false;
 	up_write(&xdna->notifier_lock);
+	mutex_unlock(&mapp->lock);
 	amdxdna_umap_put(mapp);
 	mmput(mm);
 	goto again;
@@ -1839,6 +1940,30 @@ put_mm:
 	amdxdna_umap_put(mapp);
 	mmput(mm);
 	return ret;
+}
+
+/*
+ * Fault every range of @abo in now, as the next submit would, so that the
+ * device finds present pages with the access the range asks for. The caller
+ * must not hold mmap_lock.
+ *
+ * The pages are not flushed: this runs before the application hands the BO to
+ * the device, and it syncs the BO before using it (the shim flushes a new BO
+ * right after creating it), which writes back what the kernel zeroed or copied
+ * here too. A refault at submit is different: the pages changed after the
+ * application's last sync, so amdxdna_client_populate_ranges() flushes them.
+ */
+int amdxdna_hmm_populate(struct amdxdna_gem_obj *abo)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	struct amdxdna_umap *mapp;
+
+	down_write(&xdna->notifier_lock);
+	list_for_each_entry(mapp, &abo->mem.umap_list, node)
+		mapp->invalid = true;
+	up_write(&xdna->notifier_lock);
+
+	return amdxdna_populate_range(abo, false);
 }
 
 int amdxdna_client_populate_ranges(struct amdxdna_client *client)
@@ -1862,7 +1987,7 @@ int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 		if (!abo)
 			break;
 
-		ret = amdxdna_populate_range(abo);
+		ret = amdxdna_populate_range(abo, true);
 		if (!ret) {
 			down_write(&xdna->notifier_lock);
 			/* Re-check: notifier may have re-fired and re-added the

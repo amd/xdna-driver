@@ -36,9 +36,39 @@ enum io_test_bo_type {
 
 struct io_test_bo {
   size_t init_offset = 0;
-  std::vector<char> ubuf;
+  std::string init_file;          // data file the BO was filled from, if any
+  std::vector<char> ubuf;         // heap memory of a ubuf BO (ubuf_backing::heap)
+  void *uptr = nullptr;           // a ubuf's own mapping (other ubuf_backing kinds)
+  size_t usize = 0;               // size of that mapping, page aligned
+  std::shared_ptr<void> umem;     // unmaps uptr; declared before tbo so the BO goes first
   std::shared_ptr<bo> tbo;
 };
+
+/*
+ * What new ubuf BOs are backed by:
+ *  - heap:         a slice of a std::vector, as an application would pass a
+ *                  malloc() buffer; the default.
+ *  - private_anon: MAP_PRIVATE anonymous; MADV_DONTNEED gives new zero pages.
+ *  - shared_anon:  MAP_SHARED anonymous; MADV_DONTNEED drops only the PTEs.
+ *  - shared_file:  MAP_SHARED of an unlinked file in $XDNA_SHIM_UBUF_DIR
+ *                  (default /var/tmp); pages can be written back and evicted.
+ */
+enum class ubuf_backing { heap, private_anon, shared_anon, shared_file };
+
+void
+set_ubuf_backing(ubuf_backing backing);
+
+/** Directory that shared_file ubufs are created in. */
+std::string
+ubuf_file_dir();
+
+/** Map @size bytes (page aligned) the way set_ubuf_backing() selected; heap maps private anonymous memory. */
+std::shared_ptr<void>
+map_ubuf_memory(size_t size);
+
+// Fill @cmd_bo with an ERT_CMD_CHAIN runlist of the commands in @cmd_bos.
+void
+io_test_init_runlist_cmd(bo* cmd_bo, std::vector<bo*>& cmd_bos);
 
 class io_test_bo_set_base
 {
@@ -94,6 +124,14 @@ public:
 
   void
   reset_cmd_header();
+
+  /** Refill every data BO that was filled from a file, through its CPU mapping. */
+  void
+  reload_inputs();
+
+  /** Zero the output BO and sync it to the device, so a later run has to rewrite it. */
+  void
+  clear_output();
 
   std::array<io_test_bo, IO_TEST_BO_MAX_TYPES>&
   get_bos();
@@ -165,7 +203,8 @@ public:
 class elf_preempt_io_test_bo_set : public io_test_bo_set_base
 {
 public:
-  elf_preempt_io_test_bo_set(device *dev, const std::string& tag = "", const flow_type* flow = nullptr);
+  elf_preempt_io_test_bo_set(device *dev, const std::string& tag = "", const flow_type* flow = nullptr,
+                             bool use_ubuf = false);
 
   void
   init_cmd(hw_ctx& hwctx, bool dump) override;
