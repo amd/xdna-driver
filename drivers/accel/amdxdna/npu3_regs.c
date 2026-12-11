@@ -362,3 +362,50 @@ const struct amdxdna_dev_info dev_npu11_classic_info = {
 	.async_error		= &aie4_async_error_desc,
 	.aie_activity		= &npu3_aie_activity,
 };
+
+const struct amdxdna_dev_info dev_npu13_pf_info = {
+	.mbox_bar		= NPU3_MBOX_BAR,
+	.sram_bar		= NPU3_MBOX_BUFFER_BAR,
+	.psp_bar		= NPU3_PSP_BAR_INDEX,
+	.smu_bar		= NPU3_SMU_BAR_INDEX,
+	.default_vbnv		= "RyzenAI-npu13-pf",
+	.device_type		= AMDXDNA_DEV_TYPE_PF,
+	.dev_priv		= &npu3_dev_priv,
+	.fw_feature_tbl		= npu3_fw_feature_table,
+	.cert_feature_tbl	= npu3_cert_feature_table,
+	.max_cols		= NPU3_MAX_COLS,
+	.ops			= &aie4_pf_ops,
+	.async_error		= &aie4_async_error_desc,
+	.aie_activity		= &npu3_aie_activity,
+};
+
+const struct amdxdna_dev_info dev_npu13_vf_info = {
+	.mbox_bar		= NPU3_MBOX_BAR,
+	.sram_bar		= NPU3_MBOX_BUFFER_BAR,
+	.doorbell_bar		= NPU3_DOORBELL_BAR,
+	.default_vbnv		= "RyzenAI-npu13-vf",
+	.device_type		= AMDXDNA_DEV_TYPE_UMQ,
+	.dev_priv		= &npu3_dev_vf_priv,
+	.fw_feature_tbl		= npu3_fw_feature_table,
+	.cert_feature_tbl	= npu3_cert_feature_table,
+	.max_cols		= NPU3_MAX_COLS,
+	.ops			= &aie4_vf_ops,
+	.async_error		= &aie4_async_error_desc,
+};
+
+const struct amdxdna_dev_info dev_npu13_classic_info = {
+	.mbox_bar		= NPU3_MBOX_BAR,
+	.sram_bar		= NPU3_MBOX_BUFFER_BAR,
+	.psp_bar		= NPU3_PSP_BAR_INDEX,
+	.smu_bar		= NPU3_SMU_BAR_INDEX,
+	.doorbell_bar		= NPU3_DOORBELL_BAR,
+	.default_vbnv		= "RyzenAI-npu13",
+	.device_type		= AMDXDNA_DEV_TYPE_UMQ,
+	.dev_priv		= &npu3_dev_priv,
+	.fw_feature_tbl		= npu3_fw_feature_table,
+	.cert_feature_tbl	= npu3_cert_feature_table,
+	.max_cols		= NPU3_MAX_COLS,
+	.ops			= &aie4_classic_ops,
+	.async_error		= &aie4_async_error_desc,
+	.aie_activity		= &npu3_aie_activity,
+};
