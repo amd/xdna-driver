@@ -16,6 +16,7 @@
 #include <linux/iosys-map.h>
 #include <linux/hmm.h>
 #include <linux/pagemap.h>
+#include <linux/sched/signal.h>
 #include <linux/swap.h>
 #include <linux/vmalloc.h>
 
@@ -1811,9 +1812,60 @@ int amdxdna_drm_get_bo_usage(struct drm_device *dev, struct amdxdna_drm_get_arra
 	return 0;
 }
 
-static int amdxdna_populate_range(struct amdxdna_gem_obj *abo)
+#ifndef HAVE_7_3_hmm_range_fault_unlocked_timeout
+/*
+ * hmm_range_fault_unlocked_timeout() is in Linux 7.3 and later. Before, do what
+ * it does with hmm_range_fault(): take mmap_lock, and retry while the range is
+ * invalidated under the fault, refreshing its notifier sequence, until
+ * @timeout jiffies have passed (0: no limit) or a fatal signal is pending.
+ *
+ * The time limit starts once the first fault returns. From 7.3 a fault that
+ * has to wait, for I/O or swap-in, drops mmap_lock, which restarts the limit;
+ * hmm_range_fault() before never drops it, so the limit would otherwise count
+ * a slow first fault and fail its first retry.
+ */
+static int hmm_range_fault_unlocked_timeout(struct hmm_range *range,
+					    unsigned long timeout)
+{
+	struct mm_struct *mm = range->notifier->mm;
+	unsigned long deadline = 0;
+	bool started = false;
+	int ret;
+
+	do {
+		if (started && timeout && time_after(jiffies, deadline))
+			return -EBUSY;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+
+		range->notifier_seq = mmu_interval_read_begin(range->notifier);
+		ret = mmap_read_lock_killable(mm);
+		if (ret)
+			return ret;
+		ret = hmm_range_fault(range);
+		mmap_read_unlock(mm);
+		if (!started) {
+			deadline = jiffies + timeout;
+			started = true;
+		}
+	} while (ret == -EBUSY);
+
+	return ret;
+}
+#endif
+
+/*
+ * Fault the invalid ranges of @abo in. @timeout (jiffies, 0 for no limit)
+ * bounds the retries of a range that keeps being invalidated, not the faulting
+ * itself, which may take long for a large range: each fault retries within
+ * @timeout, and the passes that start over because the range changed after its
+ * fault share another @timeout, from the first of them on. -ETIME when it is
+ * exceeded; a fatal signal ends the wait with -EINTR either way.
+ */
+static int amdxdna_populate_range(struct amdxdna_gem_obj *abo, unsigned long timeout)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	unsigned long retry_deadline = 0;
 	struct amdxdna_umap *mapp;
 	struct mm_struct *mm;
 	bool found;
@@ -1843,19 +1895,24 @@ again:
 		return -EFAULT;
 	}
 
-	mutex_lock(&mapp->lock);
-	mapp->range.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
-	mmap_read_lock(mm);
-	ret = hmm_range_fault(&mapp->range);
-	mmap_read_unlock(mm);
+	ret = mutex_lock_killable(&mapp->lock);
+	if (ret)
+		goto put_mm;
+
+	/* Another caller may have faulted the range in while we waited. */
+	down_read(&xdna->notifier_lock);
+	found = mapp->invalid && !mapp->unmapped;
+	up_read(&xdna->notifier_lock);
+	if (!found) {
+		mutex_unlock(&mapp->lock);
+		amdxdna_umap_put(mapp);
+		mmput(mm);
+		goto again;
+	}
+
+	ret = hmm_range_fault_unlocked_timeout(&mapp->range, timeout);
 	if (ret) {
 		mutex_unlock(&mapp->lock);
-		if (ret == -EBUSY) {
-			amdxdna_umap_put(mapp);
-			mmput(mm);
-			goto again;
-		}
-
 		goto put_mm;
 	}
 
@@ -1882,6 +1939,14 @@ again:
 		mutex_unlock(&mapp->lock);
 		amdxdna_umap_put(mapp);
 		mmput(mm);
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		if (timeout) {
+			if (!retry_deadline)
+				retry_deadline = jiffies + timeout;
+			else if (time_after(jiffies, retry_deadline))
+				return -ETIME;
+		}
 		goto again;
 	}
 	mapp->invalid = false;
@@ -1894,7 +1959,8 @@ again:
 put_mm:
 	amdxdna_umap_put(mapp);
 	mmput(mm);
-	return ret;
+	/* hmm_range_fault_unlocked_timeout() gives -EBUSY when out of time. */
+	return ret == -EBUSY ? -ETIME : ret;
 }
 
 int amdxdna_client_populate_ranges(struct amdxdna_client *client)
@@ -1918,7 +1984,7 @@ int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 		if (!abo)
 			break;
 
-		ret = amdxdna_populate_range(abo);
+		ret = amdxdna_populate_range(abo, msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT));
 		if (!ret) {
 			down_write(&xdna->notifier_lock);
 			/* Re-check: notifier may have re-fired and re-added the
