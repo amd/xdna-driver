@@ -119,6 +119,7 @@ void TEST_dpm_refcount_scaling(device::id_type, std::shared_ptr<device>&, arg_ty
 void TEST_certlog_attach_detach(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_certlog_multi_uc(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_certlog_num_ucs_overflow(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_certlog_max_uc_across_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_certlog_invalid_uc_index(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_certlog_payload_overflow(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_dbgbuf_one_per_type(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1843,7 +1844,7 @@ std::vector<test_case> test_list {
   test_case{ "CERT log: max num_ucs", {},
     TEST_POSITIVE, {npu3, npu3vf, npu12}, {}, TEST_certlog_multi_uc, {}
   },
-  test_case{ "CERT log: num_ucs > AIE4_MAX_NUM_CERTS rejected", {},
+  test_case{ "CERT log: num_ucs above the device max rejected", {},
     TEST_POSITIVE, {npu3, npu3vf, npu12}, {}, TEST_certlog_num_ucs_overflow, {}
   },
   test_case{ "CERT log: out-of-range uc index rejected", {},
@@ -1851,6 +1852,11 @@ std::vector<test_case> test_list {
   },
   test_case{ "CERT log: payload overflow rejected", {},
     TEST_POSITIVE, {npu3, npu3vf, npu12}, {}, TEST_certlog_payload_overflow, {}
+  },
+  // The device suspends with a log buffer for every uC attached; the driver
+  // configures it again on resume. Needs the native driver for runtime PM.
+  test_case{ "CERT log: max uCs kept across auto-suspend", {},
+    TEST_POSITIVE, {npu3, npu12}, {amdxdna}, TEST_certlog_max_uc_across_suspend, {}
   },
   test_case{ "debug BO: one per type per context", {},
     TEST_POSITIVE, {npu3, npu3vf, npu12}, {}, TEST_dbgbuf_one_per_type, {}
