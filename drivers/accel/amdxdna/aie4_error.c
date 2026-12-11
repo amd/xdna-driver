@@ -118,9 +118,11 @@ static void aie4_ctx_reset(struct aie_device *aie, u32 hw_ctx_id)
 		aie4_hwctx_wait_for_running(hwctx);
 
 		ret = aie4_hwctx_create(hwctx);
-		if (ret)
+		if (ret) {
 			XDNA_ERR(xdna, "Reset hw_ctx_id=%u ctx failed, ret %d",
 				 hw_ctx_id, ret);
+			aie4_hwctx_mark_dead(hwctx);
+		}
 		srcu_read_unlock(&hwctx->client->hwctx_srcu, idx);
 	}
 
