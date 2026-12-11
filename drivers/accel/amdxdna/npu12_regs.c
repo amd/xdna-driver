@@ -68,6 +68,6 @@ const struct amdxdna_dev_info dev_npu12_info = {
 	.hsa_level2_indirect = true,
 	.fw_feature_tbl	= npu12_fw_feature_table,
 	.cert_feature_tbl = npu12_cert_feature_table,
-	.async_error		= &aie4_async_error_desc,
+	.async_error		= &aie2ps_async_error_desc,
 	.aie_activity		= &npu12_aie_activity,
 };
