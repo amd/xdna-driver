@@ -44,6 +44,12 @@ struct drv_filter_entry {
   bool (*check)(device::id_type, device*);
 };
 
+// Per-enum uC geometry entry: uCs (CERTs) per AIE column for a hw_type
+struct uc_per_col_entry {
+  hw_type hw;
+  uint32_t per_col;
+};
+
 // Per-enum hw check functions — implement device ID logic directly
 inline bool
 dev_filter_is_npu1(device::id_type id, device* dev)
@@ -110,6 +116,16 @@ inline const hw_filter_entry hw_filter_table[] = {
   { npu12,   dev_filter_is_npu12  },
 };
 
+// uc_per_col_table: one entry per hw_type that has a CERT. npu3 and npu3vf have
+// two uCs per column; npu12 and ve2 (aie2ps) have one. A hw_type without an entry
+// has no known CERT count. When adding a new hw_type with a CERT, add it here.
+inline const uc_per_col_entry uc_per_col_table[] = {
+  { npu3,    2 },
+  { npu3vf,  2 },
+  { ve2,     1 },
+  { npu12,   1 },
+};
+
 // driver checker
 inline bool
 drv_filter_is_amdxdna(device::id_type id, device* dev)
@@ -167,6 +183,18 @@ match_drv(const std::vector<drv_type>& drv_list, device::id_type id, device* dev
     }
   }
   return false;
+}
+
+// uc_per_col_of: uCs (CERTs) per AIE column of the device, from
+// uc_per_col_table. Throws when the device's hw_type has no row.
+inline uint32_t
+uc_per_col_of(device::id_type id, device* dev)
+{
+  for (const auto& entry : uc_per_col_table) {
+    if (match_hw({entry.hw}, id, dev))
+      return entry.per_col;
+  }
+  throw std::runtime_error("no uc_per_col_table entry for this device");
 }
 
 // Thrown by a test that finds at run time that the device cannot run it, so
