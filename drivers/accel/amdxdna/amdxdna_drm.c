@@ -170,6 +170,15 @@ static void amdxdna_client_cleanup(struct amdxdna_client *client)
 	amdxdna_hwctx_remove_all(client);
 	list_del(&client->node);
 	xa_destroy(&client->hwctx_xa);
+	/*
+	 * An MMU notifier of one of the client's BOs may still be in a
+	 * hwctx_srcu read section, waiting for the client's jobs: the BO's
+	 * handle is closed and abo->client cleared before this runs, but the
+	 * notifier took its client before that. Destroying a hwctx waits for
+	 * those readers, but a client may have no hwctx left, or none at all.
+	 * Wait for them here, before the client is freed.
+	 */
+	synchronize_srcu(&client->hwctx_srcu);
 	cleanup_srcu_struct(&client->hwctx_srcu);
 
 	xa_for_each(&client->dev_heap_xa, heap_id, heap)
