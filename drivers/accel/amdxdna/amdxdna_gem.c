@@ -2013,12 +2013,59 @@ static int amdxdna_hmm_flush_range(struct amdxdna_umap *mapp)
 }
 
 /*
- * Fault the invalid ranges of @abo in. @timeout (jiffies, 0 for no limit)
- * bounds the retries of a range that keeps being invalidated, not the faulting
- * itself, which may take long for a large range: each fault retries within
- * @timeout, and the passes that start over because the range changed after its
- * fault share another @timeout, from the first of them on. -ETIME when it is
- * exceeded; a fatal signal ends the wait with -EINTR either way.
+ * Pages faulted in per hmm_range_fault() call. Breaking copy-on-write on a
+ * page (zero page, fork(), KSM) replaces its PTE, which fires this range's own
+ * notifier and makes hmm_range_fault() return -EBUSY; it is retried from the
+ * start of its range. hmm_range_fault() faults up to the end of the page table
+ * (2 MB) before it checks the notifier, so a large range faulted in one call
+ * would be walked again from its start for every 2 MB of such pages; in
+ * chunks, only the chunk is walked again.
+ */
+#define AMDXDNA_HMM_FAULT_PAGES	32
+
+/*
+ * Fault the range of @mapp in chunk by chunk. A chunk whose fault is undone by
+ * an invalidation, which is one anywhere in the range as the chunks share its
+ * notifier, is faulted in again, for up to HMM_RANGE_DEFAULT_TIMEOUT: a chunk
+ * is small, and one retried that long makes no progress, whatever the caller's
+ * own limit. Check for a fatal signal between chunks: from Linux 7.3,
+ * hmm_range_fault_unlocked_timeout() only looks for one when it has to sleep,
+ * waiting for mmap_lock or in a fault, and a large range has many chunks.
+ * Called with mapp->lock held, which keeps mapp->range and its hmm_pfns to this
+ * caller.
+ */
+static int amdxdna_hmm_fault_chunks(struct amdxdna_umap *mapp)
+{
+	unsigned long timeout = msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT);
+	unsigned long start = mapp->range.start, end = mapp->range.end;
+	struct hmm_range r = {
+		.notifier = &mapp->notifier,
+		.default_flags = mapp->range.default_flags,
+	};
+	unsigned long addr;
+	int ret;
+
+	for (addr = start; addr < end; addr = r.end) {
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		r.start = addr;
+		r.end = min(addr + (AMDXDNA_HMM_FAULT_PAGES << PAGE_SHIFT), end);
+		r.hmm_pfns = mapp->range.hmm_pfns + ((addr - start) >> PAGE_SHIFT);
+		ret = hmm_range_fault_unlocked_timeout(&r, timeout);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * Fault the invalid ranges of @abo in, and write back the CPU caches of their
+ * pages. @timeout (jiffies, 0 for no limit) bounds the passes
+ * over a range that start over because the range changed after its fault, from
+ * the first of them on, not the faulting itself, which may take long for a
+ * large range; each chunk of a pass retries within HMM_RANGE_DEFAULT_TIMEOUT.
+ * -ETIME when out of time; a fatal signal ends the wait with -EINTR either way.
  */
 static int amdxdna_populate_range(struct amdxdna_gem_obj *abo, unsigned long timeout)
 {
@@ -2068,7 +2115,16 @@ again:
 		goto again;
 	}
 
-	ret = hmm_range_fault_unlocked_timeout(&mapp->range, timeout);
+	/*
+	 * Sequence of the whole range, checked under notifier_lock once all
+	 * chunks are in, before the range is flushed and marked valid: an
+	 * invalidation anywhere in the range during the pass makes the check
+	 * fail, and the range is faulted in again. Copy-on-write broken by the
+	 * first pass fails the check once; the second pass finds every page
+	 * private and writable, so it replaces nothing.
+	 */
+	mapp->range.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
+	ret = amdxdna_hmm_fault_chunks(mapp);
 	if (ret) {
 		mutex_unlock(&mapp->lock);
 		goto put_mm;
