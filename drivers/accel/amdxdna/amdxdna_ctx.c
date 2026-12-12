@@ -245,8 +245,7 @@ bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client)
 	unsigned long hwctx_id;
 
 	amdxdna_for_each_hwctx(client, hwctx_id, hwctx) {
-		if (amdxdna_hwctx_report_state(hwctx, NULL, NULL) ==
-		    AMDXDNA_HWCTX_STATE_ACTIVE)
+		if (!amdxdna_hwctx_jobs_drained(hwctx))
 			return true;
 	}
 	return false;
@@ -259,9 +258,7 @@ void amdxdna_client_wait_idle(struct amdxdna_client *client)
 	unsigned long hwctx_id;
 
 	amdxdna_for_each_hwctx(client, hwctx_id, hwctx)
-		wait_event(hwctx->job_free_wq,
-			   amdxdna_hwctx_report_state(hwctx, NULL, NULL) ==
-			   AMDXDNA_HWCTX_STATE_IDLE);
+		wait_event(hwctx->job_free_wq, amdxdna_hwctx_jobs_drained(hwctx));
 }
 
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client)
@@ -734,8 +731,7 @@ void amdxdna_job_cleanup(struct amdxdna_sched_job *job)
 	amdxdna_gem_put_obj_async(job->cmd_bo);
 	mmdrop(job->mm);
 	WARN_ON(!job->submitted);
-	atomic64_inc(&job->hwctx->job_free_cnt);
-	wake_up(&job->hwctx->job_free_wq);
+	amdxdna_hwctx_job_freed(job->hwctx);
 }
 
 int amdxdna_cmd_submit(struct amdxdna_client *client,

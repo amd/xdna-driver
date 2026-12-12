@@ -873,7 +873,13 @@ int aie4_hwctx_init(struct amdxdna_hwctx *hwctx)
 		INIT_LIST_HEAD(&priv->running_job_list);
 		init_waitqueue_head(&priv->job_list_wq);
 		INIT_WORK(&priv->job_work, job_worker);
-		priv->job_work_q = alloc_ordered_workqueue("%s", 0, hwctx->name);
+		/*
+		 * The MMU notifier waits for the jobs this worker ends, so it
+		 * must make progress under memory pressure.
+		 */
+		priv->job_work_q = alloc_ordered_workqueue("amdxdna_job.%d",
+							   WQ_MEM_RECLAIM,
+							   hwctx->client->pid);
 		if (!priv->job_work_q) {
 			XDNA_ERR(xdna, "Create job_work_q failed");
 			ret = -ENOMEM;
@@ -1728,22 +1734,6 @@ void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx)
 }
 
 /*
- * True once every job counted as submitted to @hwctx has been freed. A job is
- * counted right before its first command is published, and counted as freed
- * if that command is not published, so this waits only for jobs the hardware
- * has or is about to have. It is the same count the MMU notifier waits on, so
- * a notifier that fires later in suspend or resume finds nothing to wait for.
- * Runs as a wait_event() condition, so it must not sleep.
- */
-static bool aie4_hwctx_drained(struct amdxdna_hwctx *hwctx)
-{
-	/* Read completions first, as amdxdna_hwctx_report_state() does. */
-	u64 freed = atomic64_read(&hwctx->job_free_cnt);
-
-	return atomic64_read(&hwctx->job_submit_cnt) == freed;
-}
-
-/*
  * Wait until @deadline for every job submitted to @hwctx to complete, and
  * return whether they did. Suspend calls this before destroying the ctx, so
  * that no job is left on the hardware across the power transition. Firmware
@@ -1754,6 +1744,12 @@ static bool aie4_hwctx_drained(struct amdxdna_hwctx *hwctx)
  * queue of jobs that keep making progress, a read_index forged by user space,
  * and a reset that never comes, for example because the management channel is
  * gone. The caller aborts the jobs of a ctx that did not drain.
+ *
+ * A job is counted right before its first command is published, and
+ * counted as freed if that command is not published, so this waits only
+ * for jobs the hardware has or is about to have. The MMU notifier waits on
+ * the same count, so a notifier that fires later in suspend or resume finds
+ * nothing to wait for.
  */
 bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline)
 {
@@ -1764,12 +1760,12 @@ bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline)
 
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
-	if (!priv->kernel_submit || aie4_hwctx_drained(hwctx))
+	if (!priv->kernel_submit || amdxdna_hwctx_jobs_drained(hwctx))
 		return true;
 
 	timeout = max_t(long, (long)(deadline - jiffies), 0);
 	mutex_unlock(&xdna->dev_lock);
-	drained = wait_event_timeout(hwctx->job_free_wq, aie4_hwctx_drained(hwctx),
+	drained = wait_event_timeout(hwctx->job_free_wq, amdxdna_hwctx_jobs_drained(hwctx),
 				     timeout) > 0;
 	mutex_lock(&xdna->dev_lock);
 
@@ -2011,8 +2007,7 @@ wait_ready:
 		 * none comes between this check and the publish.
 		 */
 		mutex_unlock(&hwctx->io_lock);
-		atomic64_inc(&hwctx->job_free_cnt);
-		wake_up(&hwctx->job_free_wq);
+		amdxdna_hwctx_job_freed(hwctx);
 		goto wait_ready;
 	}
 
@@ -2040,8 +2035,7 @@ job_failed:
 	 * submitted count, so that both counters only grow (see the count
 	 * above).
 	 */
-	atomic64_inc(&hwctx->job_free_cnt);
-	wake_up(&hwctx->job_free_wq);
+	amdxdna_hwctx_job_freed(hwctx);
 cancel_job:
 	cancel_pending_job(hwctx, job);
 	mmput(job->mm);
