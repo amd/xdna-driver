@@ -15,7 +15,8 @@
  * hooks here ring CERT through an AIE user event, and wake the aie4 cert_comp
  * from the AIE partition's completion callback.
  *
- * CERT faults reach aie4_handle_dev_event() through the mailbox.
+ * CERT faults reach aie4_handle_dev_event() through the mailbox. AIE tile errors
+ * are decoded by the shared amdxdna_error code, from a report the mailbox builds.
  */
 
 #include <drm/drm_drv.h>

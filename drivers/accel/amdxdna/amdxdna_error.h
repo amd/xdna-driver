@@ -137,6 +137,29 @@ enum aie_error_category {
 	AIE_ERROR_UNKNOWN,
 };
 
+/*
+ * The AIE tile error report layout is defined by the AIE device and is common
+ * to the aie2 and aie4 firmware. The categorization of an event_id (which
+ * category / driver error number it maps to) is specific to the AIE
+ * generation, so it is NOT here: each back end supplies its own tables via
+ * struct aie_async_error_desc.luts.
+ */
+
+/* Do not pack, unless the AIE side changes */
+struct aie_error {
+	__u8			row;
+	__u8			col;
+	__u32			mod_type;
+	__u8			event_id;
+};
+
+struct aie_err_info {
+	u32			err_cnt;
+	u32			ret_code;
+	u32			rsvd;
+	struct aie_error	payload[] __counted_by(err_cnt);
+};
+
 /**
  * struct aie_error_event - one AIE tile error event lookup entry
  * @event_id: hardware event id.
@@ -189,6 +212,14 @@ struct aie_async_error_desc {
 enum aie_error_category
 aie_lookup_error_category(struct aie_device *aie,
 			  u8 row, u8 event_id, u32 mod_type, const char **name);
+
+/*
+ * Decode the AIE tile error report in @vaddr (@buf_size bytes) the way a report
+ * from the device is decoded: log each error and cache the last one for
+ * DRM_AMDXDNA_HW_LAST_ASYNC_ERR. For a back end that has no device to write
+ * the report. Takes dev_lock. Returns true if the last error was cached.
+ */
+bool amdxdna_aie_decode_tile_error(struct aie_device *aie, void *vaddr, u32 buf_size);
 
 /**
  * struct amdxdna_aie_err_decode - one decoded AIE tile error
