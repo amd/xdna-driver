@@ -438,7 +438,21 @@ static int aie4_pf_hw_config(struct amdxdna_dev_hdl *ndev)
 	if (ret)
 		return ret;
 
-	return aie4_pci_config_fw(ndev);
+	ret = aie4_pci_config_fw(ndev);
+	if (ret)
+		return ret;
+
+	/*
+	 * The PF skips setup_aie() (no AIE geometry / partitions), but it still
+	 * owns DPM and must seed dpm_clk_tbl so QUERY_CLOCK_METADATA /
+	 * QUERY_RESOURCE_INFO can map levels to MHz (and npu_clk_max).
+	 */
+	ret = aie4_init_dpm_freq_table(ndev);
+	if (ret)
+		/* Firmware table unavailable; fall back to the host default. */
+		(void)aie4_set_dpm(ndev, 0);
+
+	return 0;
 }
 
 //FIX this after fw_load can work after FLR
@@ -955,7 +969,9 @@ static int aie4_doorbell_mmap(struct amdxdna_client *client, struct vm_area_stru
  *      <- set_dpm_bw_busyness  |  Y    |  -    |   Y
  *      <- set_pwr_ovr_table    |  Y    |  -    |   Y
  *      <- set_dpm_cap_table    |  Y    |  -    |   Y
+ * <- init_dpm_freq_table       |  Y    |  -    |   -
  * <- setup_aie                 |  -    |  Y    |   Y
+ *      <- init_dpm_freq_table  |  -    |  Y    |   Y
  *      <- partition_init       |  -    |  Y    |   Y
  *      <- async_events_init    |  -    |  Y    |   Y
  *      <- set_power_hint       |  -    |  Y    |   Y
@@ -1166,7 +1182,9 @@ pci_disable:
  *      <- set_dpm_bw_busyness  |  Y  |  -  |   Y
  *      <- set_pwr_ovr_table    |  Y  |  -  |   Y
  *      <- set_dpm_cap_table    |  Y  |  -  |   Y
+ * <- init_dpm_freq_table       |  Y  |  -  |   -
  * <- setup_aie                 |  -  |  Y  |   Y
+ *      <- init_dpm_freq_table  |  -  |  Y  |   Y
  *      <- partition_init       |  -  |  Y  |   Y
  *      <- async_events_init    |  -  |  Y  |   Y
  *      <- set_power_hint       |  -  |  Y  |   Y
