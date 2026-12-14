@@ -163,7 +163,7 @@ struct amdxdna_dev_hdl {
 	struct dpm_clk_freq		dpm_clk_tbl[AIE4_MAX_DPM_LEVEL_COUNT];
 
 	struct xarray                   cert_comp_xa; /* device level indexed by msix id */
-	struct mutex                    cert_comp_lock; /* protects cert_comp operations*/
+	struct mutex                    cert_comp_lock; /* xa, refs; no allocation under it */
 
 	struct amdxdna_msg_buf_hdl	*work_buf_hdl;
 
