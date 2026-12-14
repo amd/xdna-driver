@@ -36,11 +36,12 @@ static void job_worker(struct work_struct *work);
 /*
  * Return the completion notifier for @msix_idx with a reference, creating it
  * if no context uses the index. The job worker takes cert_comp_lock to drop
- * its reference, and the MMU notifier may wait for the worker, so no memory is
- * allocated under cert_comp_lock: creators are serialized by dev_lock instead,
- * and the new notifier is stored into a slot reserved beforehand. A release
- * erases its entry and frees its notification under cert_comp_lock, so once
- * the index is found absent, nothing of a previous notifier is left.
+ * its reference, and the MMU notifier may wait for the worker, so the lookup
+ * allocates no memory under cert_comp_lock: creators are serialized by
+ * dev_lock instead, and the new notifier is stored into a slot reserved
+ * beforehand. A release erases its entry and frees its notification under
+ * cert_comp_lock, so once the index is found absent, nothing of a previous
+ * notifier is left.
  */
 static struct cert_comp *aie4_lookup_cert_comp(struct amdxdna_dev_hdl *ndev, u32 msix_idx)
 {
@@ -50,13 +51,13 @@ static struct cert_comp *aie4_lookup_cert_comp(struct amdxdna_dev_hdl *ndev, u32
 
 	lockdep_assert_held(&xdna->dev_lock);
 
-	scoped_guard(mutex, &ndev->cert_comp_lock) {
-		cert_comp = xa_load(&ndev->cert_comp_xa, msix_idx);
-		if (cert_comp) {
-			kref_get(&cert_comp->kref);
-			return cert_comp;
-		}
-	}
+	mutex_lock(&ndev->cert_comp_lock);
+	cert_comp = xa_load(&ndev->cert_comp_xa, msix_idx);
+	if (cert_comp)
+		kref_get(&cert_comp->kref);
+	mutex_unlock(&ndev->cert_comp_lock);
+	if (cert_comp)
+		return cert_comp;
 
 	cert_comp = kzalloc_obj(*cert_comp);
 	if (!cert_comp)
@@ -82,8 +83,9 @@ static struct cert_comp *aie4_lookup_cert_comp(struct amdxdna_dev_hdl *ndev, u32
 	}
 
 	/* Into the reserved slot, which allocates no memory. */
-	scoped_guard(mutex, &ndev->cert_comp_lock)
-		ret = xa_err(xa_store(&ndev->cert_comp_xa, msix_idx, cert_comp, GFP_NOWAIT));
+	mutex_lock(&ndev->cert_comp_lock);
+	ret = xa_err(xa_store(&ndev->cert_comp_xa, msix_idx, cert_comp, GFP_NOWAIT));
+	mutex_unlock(&ndev->cert_comp_lock);
 	if (ret) {
 		XDNA_ERR(xdna, "store cert_comp for msix idx %u failed %d", msix_idx, ret);
 		goto free_irq;
