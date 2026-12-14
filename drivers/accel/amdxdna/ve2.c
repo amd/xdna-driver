@@ -97,8 +97,9 @@ int aie4_set_dpm(struct amdxdna_dev_hdl *ndev, u32 dpm_level)
 	return 0;
 }
 
-void aie4_update_counters(struct amdxdna_dev_hdl *ndev)
+int aie4_update_counters(struct amdxdna_dev_hdl *ndev)
 {
+	return 0;
 }
 
 /* No host-side DPM table: levels come from firmware only. */

@@ -405,7 +405,10 @@ static int aie4_query_clock_metadata(struct amdxdna_client *client,
 	if (!clock)
 		return -ENOMEM;
 
-	aie4_update_counters(ndev);
+	ret = aie4_update_counters(ndev);
+	if (ret)
+		goto free_clock;
+
 	snprintf(clock->mp_npu_clock.name, sizeof(clock->mp_npu_clock.name),
 		 "NPU H Clock");
 	clock->mp_npu_clock.freq_mhz = ndev->aie.npuclk_freq;
@@ -416,6 +419,7 @@ static int aie4_query_clock_metadata(struct amdxdna_client *client,
 	if (copy_to_user(u64_to_user_ptr(args->buffer), clock, buf_sz))
 		ret = -EFAULT;
 
+free_clock:
 	kfree(clock);
 	return ret;
 }
@@ -428,11 +432,15 @@ static int aie4_query_resource_info(struct amdxdna_client *client,
 	struct amdxdna_dev *xdna;
 	u32 npuclk, hclk;
 	u32 buf_sz;
+	int ret;
 
 	xdna = client->xdna;
 	ndev = xdna->dev_handle;
 
-	aie4_update_counters(ndev);
+	ret = aie4_update_counters(ndev);
+	if (ret)
+		return ret;
+
 	res_info.npu_clk_max = ndev->dpm_clk_tbl[ndev->max_aieclk_level].hclk;
 	res_info.npu_tops_max = ndev->aie.max_tops;
 	res_info.npu_tops_curr = ndev->aie.curr_tops;

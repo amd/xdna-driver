@@ -101,8 +101,9 @@ int aie4_set_dpm(struct amdxdna_dev_hdl *ndev, u32 dpm_level)
  * DRM_AMDXDNA_QUERY_CLOCK_METADATA / QUERY_RESOURCE_INFO report stale values on
  * the platform -- part of the deferred bring-up (see the file header NOTE).
  */
-void aie4_update_counters(struct amdxdna_dev_hdl *ndev)
+int aie4_update_counters(struct amdxdna_dev_hdl *ndev)
 {
+	return 0;
 }
 
 /* No host-side DPM table: levels come from firmware only. */

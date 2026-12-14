@@ -422,7 +422,7 @@ void aie4_debugfs_add_dpm_config(struct amdxdna_dev *xdna);
  * ndev->dpm_clk_tbl before the firmware levels are overlaid, or NULL if none.
  */
 int aie4_set_dpm(struct amdxdna_dev_hdl *ndev, u32 dpm_level);
-void aie4_update_counters(struct amdxdna_dev_hdl *ndev);
+int aie4_update_counters(struct amdxdna_dev_hdl *ndev);
 const struct dpm_clk_freq *aie4_default_dpm_clk_tbl(struct amdxdna_dev_hdl *ndev);
 void aie4_transport_debugfs_init(struct amdxdna_dev *xdna);
 

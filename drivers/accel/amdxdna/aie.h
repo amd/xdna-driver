@@ -112,8 +112,10 @@ struct aie_hw_ops {
 #define aie_update_counters(ndev)					\
 ({									\
 	typeof(ndev) _ndev = ndev;					\
+	int _ret = 0;							\
 	if ((_ndev)->priv->hw_ops->update_counters)			\
-		(_ndev)->priv->hw_ops->update_counters(&_ndev->aie);	\
+		_ret = (_ndev)->priv->hw_ops->update_counters(&_ndev->aie); \
+	_ret;								\
 })
 
 #define DECLARE_AIE_MSG(name, op) \
