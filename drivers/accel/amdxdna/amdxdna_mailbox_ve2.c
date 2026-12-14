@@ -37,6 +37,8 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 
+#include "trace/events/amdxdna.h"
+
 #include "aie4.h"
 #include "aie4_msg_priv.h"
 #include "ve2.h"
@@ -51,6 +53,9 @@
 #define VE2_CERT_VERSION_SIZE		0x40
 #define VE2_FW_HASH_LEN			41
 #define VE2_FW_DATE_LEN			11
+
+/* Same name every aie4 mailbox transport gives its mbox_* events. */
+#define MAILBOX_NAME			"xdna_mailbox"
 
 /* Reported to aie4 so the shared feature check accepts this CERT. */
 #define VE2_HOST_QUEUE_MAJOR		1
@@ -212,6 +217,9 @@ static void ve2_part_event(u32 partition_id, void *priv)
 {
 	struct ve2_part *part = priv;
 	unsigned long flags;
+
+	/* part->id is the index the aie4 layer registered the cert under. */
+	trace_uc_irq_handle("cert", part->id);
 
 	spin_lock_irqsave(&part->notify_lock, flags);
 	if (part->notify_cb)
@@ -1306,6 +1314,12 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mailbox_chann,
 
 	mb = mailbox_chann->mb;
 	mutex_lock(&mb->lock);
+	/*
+	 * Messages are handled inline and carry no id, so tail and head are
+	 * both reported with id 0 and always pair up under mb->lock.  The
+	 * channel/irq argument is 0 as there is no mailbox interrupt.
+	 */
+	trace_mbox_set_tail(MAILBOX_NAME, 0, msg->opcode, 0);
 	switch (msg->opcode) {
 	case AIE4_MSG_OP_IDENTIFY:
 		ret = ve2_op_identify(mb, msg);
@@ -1339,6 +1353,7 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mailbox_chann,
 		ret = -EOPNOTSUPP;
 		break;
 	}
+	trace_mbox_set_head(MAILBOX_NAME, 0, msg->opcode, 0);
 	mutex_unlock(&mb->lock);
 	return ret;
 }

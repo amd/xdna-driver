@@ -35,11 +35,20 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 
+#include "trace/events/amdxdna.h"
+
 #include "aie4.h"
 #include "amdxdna_mailbox.h"
 #include "amdxdna_mailbox_plat.h"
 #include "amdxdna_plat_ring.h"
 #include "amdxdna_drv.h"
+
+/*
+ * Name shared by every aie4 mailbox transport for its mbox_* events, so one
+ * trace filter fits all of them.  The platform has a single IPI channel rather
+ * than a vector per channel, so the irq argument of these events is always 0.
+ */
+#define MAILBOX_NAME			"xdna_mailbox"
 
 /*
  * Staging buffer for one mgmt response payload.  The firmware caps a whole
@@ -384,6 +393,9 @@ static void plat_mailbox_drain(struct mailbox *mb)
 			break;
 		}
 
+		/* Traced before the waiter wakes, so it never follows its own wake-up. */
+		trace_mbox_set_head(MAILBOX_NAME, 0, msg_hdr.opcode, msg_hdr.id);
+
 		/*
 		 * A message that answers no inflight command goes to the async
 		 * sink, which decides whether firmware sent it on its own.  buf
@@ -419,6 +431,7 @@ static void plat_mailbox_rx_work(struct work_struct *work)
 {
 	struct mailbox *mb = container_of(work, struct mailbox, rx_work);
 
+	trace_mbox_rx_worker(MAILBOX_NAME, 0);
 	plat_mailbox_drain(mb);
 }
 
@@ -436,8 +449,11 @@ static void plat_mailbox_cert_notify(struct mailbox *mb)
 	unsigned long idx;
 
 	xa_lock_irqsave(&mb->notify_xa, flags);
-	xa_for_each(&mb->notify_xa, idx, cert_comp)
+	xa_for_each(&mb->notify_xa, idx, cert_comp) {
+		/* idx is the cert's msix_idx, the id every aie4 part reports. */
+		trace_uc_irq_handle("cert", idx);
 		wake_up_all(&cert_comp->waitq);
+	}
 	xa_unlock_irqrestore(&mb->notify_xa, flags);
 
 	/* The firmware drained the doorbell ring; wake any backpressured producer. */
@@ -452,6 +468,8 @@ static void plat_mailbox_rx_callback(struct mbox_client *cl, void *data)
 {
 	struct mailbox *mb = container_of(cl, struct mailbox, rx_cl);
 	int ret;
+
+	trace_mbox_irq_handle(MAILBOX_NAME, 0);
 
 	/*
 	 * The RX channel outlives the mgmt channel, so skip the wakeups once it
@@ -864,6 +882,15 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mailbox_chann,
 		kfree(ifm);
 		return ret;
 	}
+
+	/*
+	 * Traced before the record is produced, which also publishes the
+	 * producer index.  The response is drained without tx_lock, so tracing
+	 * after publication would let a reply on an in-flight IPI be traced
+	 * first.  If the ring is full the event is still emitted; the
+	 * "ring full" error logged below marks that message as never sent.
+	 */
+	trace_mbox_set_tail(MAILBOX_NAME, 0, msg->opcode, id);
 
 	ret = plat_ring_mgmt_produce(mb->tx_hdr, mb->tx_ring, mb->mgmt_ring_mask,
 				     &hdr, msg->send_data, msg->send_size,
