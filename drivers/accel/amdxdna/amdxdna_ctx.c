@@ -10,6 +10,7 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_print.h>
+#include <linux/capability.h>
 #include <linux/xarray.h>
 
 #define CREATE_TRACE_POINTS
@@ -302,6 +303,14 @@ int amdxdna_drm_create_hwctx_ioctl(struct drm_device *dev, void *data, struct dr
 		XDNA_ERR(xdna, "Access QoS info failed");
 		kfree(hwctx);
 		return -EFAULT;
+	}
+
+	/* Reserve real-time priority for privileged callers */
+	if (hwctx->qos.priority == AMDXDNA_QOS_REALTIME_PRIORITY &&
+	    !capable(CAP_SYS_NICE)) {
+		XDNA_DBG(xdna, "Real-time priority needs CAP_SYS_NICE");
+		kfree(hwctx);
+		return -EPERM;
 	}
 
 	hwctx->client = client;
