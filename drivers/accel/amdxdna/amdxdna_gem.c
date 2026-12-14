@@ -2026,14 +2026,49 @@ static int amdxdna_hmm_flush_range(struct amdxdna_umap *mapp)
 /*
  * Fault the range of @mapp in chunk by chunk. A chunk whose fault is undone by
  * an invalidation, which is one anywhere in the range as the chunks share its
- * notifier, is faulted in again, for up to HMM_RANGE_DEFAULT_TIMEOUT: a chunk
- * is small, and one retried that long makes no progress, whatever the caller's
- * own limit. Check for a fatal signal between chunks: from Linux 7.3,
+ * notifier, is faulted in again, within HMM_RANGE_DEFAULT_TIMEOUT per call, see
+ * amdxdna_hmm_fault_chunk(): a chunk is small, and one retried that long makes
+ * no progress, whatever the caller's own limit. Check for a fatal signal
+ * between chunks: from Linux 7.3,
  * hmm_range_fault_unlocked_timeout() only looks for one when it has to sleep,
  * waiting for mmap_lock or in a fault, and a large range has many chunks.
  * Called with mapp->lock held, which keeps mapp->range and its hmm_pfns to this
  * caller.
  */
+/*
+ * hmm_range_fault_unlocked_timeout() calls for one chunk, at most, each with
+ * its own time limit, before the chunk is given up on.
+ */
+#define AMDXDNA_HMM_FAULT_TRIES	3
+
+/*
+ * Fault @r in with hmm_range_fault_unlocked_timeout(), and call it again when
+ * it runs out of time. Its time limit is meant for a range that keeps being
+ * invalidated, but it counts the time its first fault takes too, from Linux
+ * 7.3 on, unless the fault drops mmap_lock. A fault can take long without
+ * dropping it: breaking copy-on-write fires the range's own notifier, which
+ * waits for every job of the client, and mmu_interval_read_begin() waits for
+ * an invalidation in progress. The retry that the copy-on-write invalidation
+ * itself causes then finds no time left, and a submit failed with -ETIME
+ * because of jobs that were merely still running. A new call starts a new
+ * limit, and finds in place the pages the first one faulted in. A chunk that
+ * keeps being invalidated still gives up, after that many limits.
+ */
+static int amdxdna_hmm_fault_chunk(struct hmm_range *r, unsigned long timeout)
+{
+	int i, ret;
+
+	for (i = 0; i < AMDXDNA_HMM_FAULT_TRIES; i++) {
+		if (i && fatal_signal_pending(current))
+			return -EINTR;
+		ret = hmm_range_fault_unlocked_timeout(r, timeout);
+		if (ret != -EBUSY)
+			break;
+	}
+
+	return ret;
+}
+
 static int amdxdna_hmm_fault_chunks(struct amdxdna_umap *mapp)
 {
 	unsigned long timeout = msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT);
@@ -2051,7 +2086,7 @@ static int amdxdna_hmm_fault_chunks(struct amdxdna_umap *mapp)
 		r.start = addr;
 		r.end = min(addr + (AMDXDNA_HMM_FAULT_PAGES << PAGE_SHIFT), end);
 		r.hmm_pfns = mapp->range.hmm_pfns + ((addr - start) >> PAGE_SHIFT);
-		ret = hmm_range_fault_unlocked_timeout(&r, timeout);
+		ret = amdxdna_hmm_fault_chunk(&r, timeout);
 		if (ret)
 			return ret;
 	}
@@ -2061,16 +2096,26 @@ static int amdxdna_hmm_fault_chunks(struct amdxdna_umap *mapp)
 
 /*
  * Fault the invalid ranges of @abo in, and write back the CPU caches of their
- * pages. @timeout (jiffies, 0 for no limit) bounds the passes
- * over a range that start over because the range changed after its fault, from
- * the first of them on, not the faulting itself, which may take long for a
- * large range; each chunk of a pass retries within HMM_RANGE_DEFAULT_TIMEOUT.
- * -ETIME when out of time; a fatal signal ends the wait with -EINTR either way.
+ * pages. @timeout (jiffies, 0 for no limit) bounds the passes over a range that
+ * start over because the range changed after its fault: -ETIME once the range
+ * has started over AMDXDNA_POPULATE_RETRIES times after the first and @timeout
+ * has passed since the first. Not the faulting itself, which may take long for
+ * a large range; each chunk of a pass retries within HMM_RANGE_DEFAULT_TIMEOUT,
+ * see amdxdna_hmm_fault_chunk(). A fatal signal ends the wait with -EINTR
+ * either way.
  */
+/*
+ * Passes over a range that start over, after the first, before @timeout can
+ * end them: a pass over a large range, faulting it in and flushing it, can
+ * take longer than @timeout by itself, and must not use it all up.
+ */
+#define AMDXDNA_POPULATE_RETRIES	4
+
 static int amdxdna_populate_range(struct amdxdna_gem_obj *abo, unsigned long timeout)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
 	unsigned long retry_deadline = 0;
+	unsigned int retries = 0;
 	struct amdxdna_umap *mapp;
 	struct mm_struct *mm;
 	bool found;
@@ -2183,7 +2228,8 @@ retry:
 	if (timeout) {
 		if (!retry_deadline)
 			retry_deadline = jiffies + timeout;
-		else if (time_after(jiffies, retry_deadline))
+		else if (++retries >= AMDXDNA_POPULATE_RETRIES &&
+			 time_after(jiffies, retry_deadline))
 			return -ETIME;
 	}
 	goto again;
