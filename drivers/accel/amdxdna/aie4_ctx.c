@@ -33,18 +33,29 @@
 
 static void job_worker(struct work_struct *work);
 
+/*
+ * Return the completion notifier for @msix_idx with a reference, creating it
+ * if no context uses the index. The job worker takes cert_comp_lock to drop
+ * its reference, and the MMU notifier may wait for the worker, so no memory is
+ * allocated under cert_comp_lock: creators are serialized by dev_lock instead,
+ * and the new notifier is stored into a slot reserved beforehand. A release
+ * erases its entry and frees its notification under cert_comp_lock, so once
+ * the index is found absent, nothing of a previous notifier is left.
+ */
 static struct cert_comp *aie4_lookup_cert_comp(struct amdxdna_dev_hdl *ndev, u32 msix_idx)
 {
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
 	struct cert_comp *cert_comp;
 	int ret;
 
-	guard(mutex)(&ndev->cert_comp_lock);
+	lockdep_assert_held(&xdna->dev_lock);
 
-	cert_comp = xa_load(&ndev->cert_comp_xa, msix_idx);
-	if (cert_comp) {
-		kref_get(&cert_comp->kref);
-		return cert_comp;
+	scoped_guard(mutex, &ndev->cert_comp_lock) {
+		cert_comp = xa_load(&ndev->cert_comp_xa, msix_idx);
+		if (cert_comp) {
+			kref_get(&cert_comp->kref);
+			return cert_comp;
+		}
 	}
 
 	cert_comp = kzalloc_obj(*cert_comp);
@@ -57,14 +68,22 @@ static struct cert_comp *aie4_lookup_cert_comp(struct amdxdna_dev_hdl *ndev, u32
 	init_waitqueue_head(&cert_comp->waitq);
 	kref_init(&cert_comp->kref);
 
+	ret = xa_reserve(&ndev->cert_comp_xa, msix_idx, GFP_KERNEL);
+	if (ret) {
+		XDNA_ERR(xdna, "reserve cert_comp for msix idx %u failed %d", msix_idx, ret);
+		goto free_cert_comp;
+	}
+
 	/* Transport-specific: PCI wires an MSI-X irq, platform an IPI callback. */
 	ret = aie4_request_notification(cert_comp);
 	if (ret) {
 		XDNA_ERR(xdna, "request notification for msix idx %u failed %d", msix_idx, ret);
-		goto free_cert_comp;
+		goto release_slot;
 	}
 
-	ret = xa_err(xa_store(&ndev->cert_comp_xa, msix_idx, cert_comp, GFP_KERNEL));
+	/* Into the reserved slot, which allocates no memory. */
+	scoped_guard(mutex, &ndev->cert_comp_lock)
+		ret = xa_err(xa_store(&ndev->cert_comp_xa, msix_idx, cert_comp, GFP_NOWAIT));
 	if (ret) {
 		XDNA_ERR(xdna, "store cert_comp for msix idx %u failed %d", msix_idx, ret);
 		goto free_irq;
@@ -74,6 +93,8 @@ static struct cert_comp *aie4_lookup_cert_comp(struct amdxdna_dev_hdl *ndev, u32
 
 free_irq:
 	aie4_free_notification(cert_comp);
+release_slot:
+	xa_release(&ndev->cert_comp_xa, msix_idx);
 free_cert_comp:
 	kfree(cert_comp);
 	return ERR_PTR(ret);
