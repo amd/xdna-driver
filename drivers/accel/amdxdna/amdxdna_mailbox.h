@@ -135,9 +135,32 @@ void xdna_mailbox_set_async_cb(struct mailbox_channel *mailbox_chann, void *asyn
 void xdna_mailbox_free_channel(struct mailbox_channel *mailbox_chann);
 
 /*
+ * xdna_mailbox_quiesce_channel() -- shut down the receive path of a channel
+ *
+ * @mailbox_chann: the handle return from xdna_mailbox_create_channel()
+ *
+ * Release the irq and drain the RX worker, so that no more responses are
+ * consumed from the channel. Messages that are still in flight are left
+ * pending; use xdna_mailbox_abort_msgs() to complete them.
+ */
+void xdna_mailbox_quiesce_channel(struct mailbox_channel *mailbox_chann);
+
+/*
+ * xdna_mailbox_abort_msgs() -- complete the messages still in flight
+ *
+ * @mailbox_chann: the handle return from xdna_mailbox_create_channel()
+ *
+ * Call each pending message's notify_cb with no data, which tells the caller
+ * that the message was aborted. The channel must be quiesced first.
+ */
+void xdna_mailbox_abort_msgs(struct mailbox_channel *mailbox_chann);
+
+/*
  * xdna_mailbox_stop_channel() -- stop mailbox channel
  *
  * @mailbox_chann: the handle return from xdna_mailbox_create_channel()
+ *
+ * Quiesce the channel and abort the messages still in flight.
  */
 void xdna_mailbox_stop_channel(struct mailbox_channel *mailbox_chann);
 

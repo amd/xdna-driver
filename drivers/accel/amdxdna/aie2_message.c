@@ -431,8 +431,9 @@ int aie2_destroy_context(struct amdxdna_dev_hdl *ndev, struct amdxdna_hwctx *hwc
 	if (!hwctx->priv->mbox_chann)
 		return 0;
 
-	xdna_mailbox_stop_channel(hwctx->priv->mbox_chann);
+	xdna_mailbox_quiesce_channel(hwctx->priv->mbox_chann);
 	ret = aie2_destroy_context_req(ndev, hwctx->fw_ctx_id);
+	xdna_mailbox_abort_msgs(hwctx->priv->mbox_chann);
 	xdna_mailbox_free_channel(hwctx->priv->mbox_chann);
 	XDNA_DBG(xdna, "Destroyed fw ctx %d", hwctx->fw_ctx_id);
 	hwctx->priv->mbox_chann = NULL;

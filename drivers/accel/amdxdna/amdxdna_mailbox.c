@@ -676,11 +676,8 @@ xdna_mailbox_start_channel(struct mailbox_channel *mb_chann,
 	return 0;
 }
 
-void xdna_mailbox_stop_channel(struct mailbox_channel *mb_chann)
+void xdna_mailbox_quiesce_channel(struct mailbox_channel *mb_chann)
 {
-	struct mailbox_msg *mb_msg;
-	u32 i;
-
 	if (!mb_chann)
 		return;
 
@@ -689,6 +686,17 @@ void xdna_mailbox_stop_channel(struct mailbox_channel *mb_chann)
 
 	/* Cancel RX work and wait for it to finish */
 	drain_workqueue(mb_chann->work_q);
+
+	MB_DBG(mb_chann, "Mailbox channel quiesced, irq: %d", mb_chann->msix_irq);
+}
+
+void xdna_mailbox_abort_msgs(struct mailbox_channel *mb_chann)
+{
+	struct mailbox_msg *mb_msg;
+	u32 i;
+
+	if (!mb_chann)
+		return;
 
 	/* Release any in-flight messages in the pool
 	 *
@@ -706,6 +714,15 @@ void xdna_mailbox_stop_channel(struct mailbox_channel *mb_chann)
 		       mb_msg->pkg.header.id, mb_msg->pkg.header.opcode);
 		mailbox_msg_done(mb_msg, NULL, 0);
 	}
+}
+
+void xdna_mailbox_stop_channel(struct mailbox_channel *mb_chann)
+{
+	if (!mb_chann)
+		return;
+
+	xdna_mailbox_quiesce_channel(mb_chann);
+	xdna_mailbox_abort_msgs(mb_chann);
 
 	MB_DBG(mb_chann, "Mailbox channel stopped, irq: %d", mb_chann->msix_irq);
 }
