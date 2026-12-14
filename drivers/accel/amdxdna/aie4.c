@@ -271,12 +271,17 @@ int aie4_init_dpm_freq_table(struct amdxdna_dev_hdl *ndev)
 		}
 	}
 
+	/*
+	 * As on AIE2 and in the default table, .hclk holds the clock of the
+	 * AIE array, the AIE clock, and .npuclk holds the NPUH clock. .hclk
+	 * goes with max_aieclk_level and .npuclk with max_npuhclk_level.
+	 */
 	memset(ndev->dpm_clk_tbl, 0, sizeof(ndev->dpm_clk_tbl));
 	for (i = 0; i < aie_levels; i++)
-		ndev->dpm_clk_tbl[i].npuclk = resp.aieclk_table.values[i];
+		ndev->dpm_clk_tbl[i].hclk = resp.aieclk_table.values[i];
 
 	for (i = 0; i < npu_levels; i++)
-		ndev->dpm_clk_tbl[i].hclk = resp.npuhclk_table.values[i];
+		ndev->dpm_clk_tbl[i].npuclk = resp.npuhclk_table.values[i];
 
 	ndev->max_aieclk_level = aie_levels - 1;
 	ndev->max_npuhclk_level = npu_levels - 1;
@@ -382,8 +387,8 @@ void aie4_max_clks_at_curr_dpm(struct amdxdna_dev_hdl *ndev,
 		npuhclk_level = 0;
 	}
 
-	*npuclk = ndev->dpm_clk_tbl[aieclk_level].npuclk;
-	*hclk = ndev->dpm_clk_tbl[npuhclk_level].hclk;
+	*npuclk = ndev->dpm_clk_tbl[npuhclk_level].npuclk;
+	*hclk = ndev->dpm_clk_tbl[aieclk_level].hclk;
 }
 
 static int aie4_query_clock_metadata(struct amdxdna_client *client,
@@ -428,14 +433,13 @@ static int aie4_query_resource_info(struct amdxdna_client *client,
 	ndev = xdna->dev_handle;
 
 	aie4_update_counters(ndev);
-	/* On AIE4, .npuclk is the AIE clock. */
-	res_info.npu_clk_max = ndev->dpm_clk_tbl[ndev->max_aieclk_level].npuclk;
+	res_info.npu_clk_max = ndev->dpm_clk_tbl[ndev->max_aieclk_level].hclk;
 	res_info.npu_tops_max = ndev->aie.max_tops;
 	res_info.npu_tops_curr = ndev->aie.curr_tops;
 	/* npu_curr_clk_max: the AIE clock at the current DPM level */
 	if (AIE_FEATURE_ON(&ndev->aie, AIE4_QUERY_DPM_LEVEL)) {
 		aie4_max_clks_at_curr_dpm(ndev, &npuclk, &hclk);
-		res_info.npu_curr_clk_max = npuclk;
+		res_info.npu_curr_clk_max = hclk;
 	}
 
 	buf_sz = min(args->buffer_size, sizeof(res_info));
@@ -481,7 +485,7 @@ static int aie4_aie_load_from_samples(struct amdxdna_dev_hdl *ndev,
 
 	elapsed_ms = second->timestamp_ms - first->timestamp_ms;
 
-	aie_clk_hz = ndev->dpm_clk_tbl[ndev->max_npuhclk_level].hclk;
+	aie_clk_hz = ndev->dpm_clk_tbl[ndev->max_aieclk_level].hclk;
 	if (aie_clk_hz)
 		aie_clk_hz *= 1000000ULL;
 	else

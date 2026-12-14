@@ -102,9 +102,9 @@ static int npu3_set_dpm(struct aie_device *aie, u32 dpm_level)
 	aie_lvl = min(dpm_level, ndev->max_aieclk_level);
 	npu_lvl = min(dpm_level, ndev->max_npuhclk_level);
 
-	aie->npuclk_freq = ndev->dpm_clk_tbl[aie_lvl].npuclk;
-	aie->hclk_freq = ndev->dpm_clk_tbl[npu_lvl].hclk;
-	aie->max_tops = AIE_DPM_TOPS(ndev, ndev->dpm_clk_tbl[ndev->max_npuhclk_level].hclk);
+	aie->npuclk_freq = ndev->dpm_clk_tbl[npu_lvl].npuclk;
+	aie->hclk_freq = ndev->dpm_clk_tbl[aie_lvl].hclk;
+	aie->max_tops = AIE_DPM_TOPS(ndev, ndev->dpm_clk_tbl[ndev->max_aieclk_level].hclk);
 	aie->curr_tops = AIE_DPM_TOPS(ndev, aie->hclk_freq);
 
 	XDNA_DBG(aie->xdna, "MP-NPU clock %d, H clock %d\n",
@@ -120,27 +120,44 @@ static int npu3_update_counters(struct aie_device *aie)
 	struct amdxdna_sensors sensors;
 	int ret;
 
+	/*
+	 * PMF reports the measured clocks: .npuclk_freq from the PMFW AIE
+	 * clock metric and .mpnpuclk_freq from the NPUH clock metric. PMF
+	 * averages them between two of its samples and reports 0 until it
+	 * has a new sample, so then keep the clocks of the last sample.
+	 */
+	ret = amdxdna_get_sensors(&sensors);
+	if (!ret) {
+		if (sensors.npuclk_freq && sensors.mpnpuclk_freq) {
+			aie->npuclk_freq = sensors.mpnpuclk_freq;
+			aie->hclk_freq = sensors.npuclk_freq;
+			aie->curr_tops = AIE_DPM_TOPS(ndev, aie->hclk_freq);
+		}
+		aie->max_tops = AIE_DPM_TOPS(ndev,
+					     ndev->dpm_clk_tbl[ndev->max_aieclk_level].hclk);
+		return 0;
+	}
+
 	/* Use firmware DPM table or pre-defined table, never mixed. */
 	ret = aie4_query_dpm_level(ndev, &aieclk_level, &npuhclk_level);
 	if (ret) {
-		/* DPM 0 is the safest known clock to report. */
-		XDNA_WARN_RATELIMITED(aie->xdna, "Failed to get DPM level from fw: %d", ret);
-		aieclk_level = 0;
-		npuhclk_level = 0;
+		XDNA_WARN(aie->xdna, "Failed to get DPM level from fw: %d", ret);
+		return ret;
 	}
 
-	aie->npuclk_freq = ndev->dpm_clk_tbl[aieclk_level].npuclk;
-	aie->hclk_freq = ndev->dpm_clk_tbl[npuhclk_level].hclk;
+	if (aieclk_level > ndev->max_aieclk_level ||
+	    npuhclk_level > ndev->max_npuhclk_level) {
+		XDNA_ERR(aie->xdna, "DPM level exceeds max: aie %u/%u, npu %u/%u",
+			 aieclk_level, ndev->max_aieclk_level,
+			 npuhclk_level, ndev->max_npuhclk_level);
+		return -EINVAL;
+	}
+
+	aie->npuclk_freq = ndev->dpm_clk_tbl[npuhclk_level].npuclk;
+	aie->hclk_freq = ndev->dpm_clk_tbl[aieclk_level].hclk;
 	aie->max_tops = AIE_DPM_TOPS(ndev,
-				     ndev->dpm_clk_tbl[ndev->max_npuhclk_level].hclk);
+				     ndev->dpm_clk_tbl[ndev->max_aieclk_level].hclk);
 	aie->curr_tops = AIE_DPM_TOPS(ndev, aie->hclk_freq);
-
-	/* The PMFW sensors, when present, report the measured clocks. */
-	ret = amdxdna_get_sensors(&sensors);
-	if (!ret && sensors.npuclk_freq && sensors.mpnpuclk_freq) {
-		aie->npuclk_freq = sensors.mpnpuclk_freq;
-		aie->hclk_freq = sensors.npuclk_freq;
-	}
 
 	return 0;
 }
