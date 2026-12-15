@@ -1750,9 +1750,9 @@ void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx)
  *
  * A job attempt is started right before its first command is published,
  * and ends at once if that command is not published, so this waits only for
- * jobs the hardware has or is about to have. The MMU notifier waits on
- * the same count, so a notifier that fires later in suspend or resume finds
- * nothing to wait for.
+ * jobs the hardware has or is about to have. The MMU notifier waits on the
+ * fences of the same attempts, which are signaled as they end, so a notifier
+ * that fires later in suspend or resume finds nothing to wait for.
  */
 bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline)
 {

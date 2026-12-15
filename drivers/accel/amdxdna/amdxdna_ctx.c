@@ -235,34 +235,6 @@ static int amdxdna_hwctx_id_alloc(struct amdxdna_dev *xdna)
 	return id;
 }
 
-/*
- * This should be called in close() and remove(). DO NOT call in other syscalls.
- * This guarantee that when hwctx and resources will be released, if user
- * doesn't call amdxdna_drm_destroy_hwctx_ioctl.
- */
-/* Caller must hold srcu_read_lock(&client->hwctx_srcu). */
-bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client)
-{
-	struct amdxdna_hwctx *hwctx;
-	unsigned long hwctx_id;
-
-	amdxdna_for_each_hwctx(client, hwctx_id, hwctx) {
-		if (!amdxdna_hwctx_jobs_drained(hwctx))
-			return true;
-	}
-	return false;
-}
-
-/* Caller must hold srcu_read_lock(&client->hwctx_srcu). */
-void amdxdna_client_wait_idle(struct amdxdna_client *client)
-{
-	struct amdxdna_hwctx *hwctx;
-	unsigned long hwctx_id;
-
-	amdxdna_for_each_hwctx(client, hwctx_id, hwctx)
-		wait_event(hwctx->job_end_wq, amdxdna_hwctx_jobs_drained(hwctx));
-}
-
 struct amdxdna_fence {
 	struct dma_fence	base;
 	spinlock_t		lock; /* for base */
@@ -303,33 +275,55 @@ static struct dma_fence *amdxdna_fence_create(struct amdxdna_dev *xdna)
 
 /*
  * Start a submission attempt of @job on its context: fault the ranges of the
- * client's invalidated BOs back in and count the attempt, under notifier_lock,
- * so that an invalidation either is faulted back in here or waits for the
- * attempt to end. Returns with notifier_lock released and the attempt counted,
- * or an error with nothing counted. The caller then publishes the job under
- * its own lock, or ends the attempt with amdxdna_job_end() or
- * amdxdna_job_restart().
+ * client's invalidated BOs back in, then count the attempt and add the job's
+ * fence to the client's hmm_ctx resv, under notifier_lock, so that an
+ * invalidation either is faulted back in here or waits for the fence. Returns
+ * with no lock held and the attempt started, or an error with nothing started.
+ * The caller then publishes the job under its own lock, or ends the attempt
+ * with amdxdna_job_end() or amdxdna_job_restart().
+ *
+ * The resv is locked before notifier_lock, which reclaim takes, and a fence
+ * slot is reserved there, as that allocates memory. It is not held while the
+ * ranges are faulted in, which takes mmap_lock. Nothing the notifier waits for
+ * takes the resv lock: the notifier waits on the fences without it, and they
+ * are signaled without it.
  */
 int amdxdna_job_start(struct amdxdna_sched_job *job)
 {
 	struct amdxdna_client *client = job->hwctx->client;
+	struct amdxdna_hmm_ctx *ctx = client->hmm_ctx;
 	struct amdxdna_hwctx *hwctx = job->hwctx;
 	struct amdxdna_dev *xdna = client->xdna;
 	int ret;
 
-	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->bo_invalid_list)) {
+	while (true) {
+		/* Nothing is started yet: restart the ioctl on a signal. */
+		if (dma_resv_lock_interruptible(&ctx->resv, NULL))
+			return -ERESTARTSYS;
+
+		ret = dma_resv_reserve_fences(&ctx->resv, 1);
+		if (ret) {
+			dma_resv_unlock(&ctx->resv);
+			return ret;
+		}
+
+		down_read(&xdna->notifier_lock);
+		if (list_empty(&ctx->bo_invalid_list))
+			break;
 		up_read(&xdna->notifier_lock);
+		dma_resv_unlock(&ctx->resv);
+
 		ret = amdxdna_client_populate_ranges(client);
 		if (ret) {
 			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
 			return ret;
 		}
-		down_read(&xdna->notifier_lock);
 	}
+	dma_resv_add_fence(&ctx->resv, job->fence, DMA_RESV_USAGE_BOOKKEEP);
 	atomic64_inc(&hwctx->job_submit_cnt);
 	job->submitted = true;
 	up_read(&xdna->notifier_lock);
+	dma_resv_unlock(&ctx->resv);
 
 	return 0;
 }
@@ -370,6 +364,11 @@ int amdxdna_job_restart(struct amdxdna_sched_job *job)
 	return job->fence ? 0 : -ENOMEM;
 }
 
+/*
+ * This should be called in close() and remove(). DO NOT call in other syscalls.
+ * This guarantee that when hwctx and resources will be released, if user
+ * doesn't call amdxdna_drm_destroy_hwctx_ioctl.
+ */
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client)
 {
 	struct amdxdna_dev *xdna = client->xdna;
