@@ -241,9 +241,8 @@ amdxdna_hwctx_report_state(struct amdxdna_hwctx *hwctx,
  * amdxdna_hwctx_report_state(), which reports a ctx without a fw context as
  * idle, this counts the jobs of such a ctx too: it may still have counted
  * jobs, as AIE4 destroys the fw context before its job worker ends the jobs
- * left on it. The MMU notifier waits for this, and so does suspend before it
- * destroys the fw context. Runs as a wait_event() condition, so it must not
- * sleep.
+ * left on it. Suspend waits for this before it destroys the fw context.
+ * Runs as a wait_event() condition, so it must not sleep.
  */
 static inline bool amdxdna_hwctx_jobs_drained(struct amdxdna_hwctx *hwctx)
 {
@@ -367,8 +366,6 @@ int amdxdna_cmd_set_error(struct amdxdna_gem_obj *abo,
 			  void *err_data, size_t size);
 
 void amdxdna_job_cleanup(struct amdxdna_sched_job *job);
-bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client);
-void amdxdna_client_wait_idle(struct amdxdna_client *client);
 int amdxdna_job_start(struct amdxdna_sched_job *job);
 void amdxdna_job_end(struct amdxdna_sched_job *job, int error);
 int amdxdna_job_restart(struct amdxdna_sched_job *job);

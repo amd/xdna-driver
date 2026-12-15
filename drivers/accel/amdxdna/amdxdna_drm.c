@@ -106,6 +106,13 @@ static int amdxdna_drm_open(struct drm_device *ddev, struct drm_file *filp)
 		return ret;
 	}
 
+	client->hmm_ctx = amdxdna_hmm_ctx_create();
+	if (!client->hmm_ctx) {
+		cleanup_srcu_struct(&client->hwctx_srcu);
+		kfree(client);
+		return -ENOMEM;
+	}
+
 	client->pid = pid_nr(rcu_access_pointer(filp->pid));
 	get_task_comm(client->name, current);
 	client->euid = current_euid();
@@ -125,6 +132,7 @@ static int amdxdna_drm_open(struct drm_device *ddev, struct drm_file *filp)
 			XDNA_WARN(xdna, "PASID not available for pid %d", client->pid);
 			if (!amdxdna_use_carveout(xdna)) {
 				XDNA_ERR(xdna, "PASID unavailable and no BO backing configured");
+				amdxdna_hmm_ctx_put(client->hmm_ctx);
 				cleanup_srcu_struct(&client->hwctx_srcu);
 				kfree(client);
 				return -EINVAL;
@@ -142,7 +150,6 @@ static int amdxdna_drm_open(struct drm_device *ddev, struct drm_file *filp)
 		drm_mm_init(&client->dev_heap_mm, xdna->dev_info->dev_mem_base,
 			    xdna->dev_info->dev_heap_max_size);
 	mutex_init(&client->mm_lock);
-	INIT_LIST_HEAD(&client->bo_invalid_list);
 	filp->driver_priv = client;
 	client->filp = filp;
 	spin_lock_init(&client->io_stats.lock);
@@ -159,8 +166,8 @@ static int amdxdna_drm_open(struct drm_device *ddev, struct drm_file *filp)
 
 static void amdxdna_client_cleanup(struct amdxdna_client *client)
 {
-	struct amdxdna_gem_obj *abo, *tmp, *heap;
 	struct amdxdna_dev *xdna = client->xdna;
+	struct amdxdna_gem_obj *heap;
 	unsigned long heap_id;
 
 	/*
@@ -178,10 +185,8 @@ static void amdxdna_client_cleanup(struct amdxdna_client *client)
 	if (xdna->dev_info->dev_heap_max_size)
 		drm_mm_takedown(&client->dev_heap_mm);
 
-	down_write(&xdna->notifier_lock);
-	list_for_each_entry_safe(abo, tmp, &client->bo_invalid_list, node)
-		list_del_init(&abo->node);
-	up_write(&xdna->notifier_lock);
+	/* Every opened BO keeps hmm_ctx alive until the BO is freed. */
+	amdxdna_hmm_ctx_put(client->hmm_ctx);
 
 	mutex_destroy(&client->mm_lock);
 	mmdrop(client->mm);
