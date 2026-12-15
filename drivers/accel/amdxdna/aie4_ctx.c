@@ -1559,12 +1559,6 @@ static void job_done(struct amdxdna_sched_job *job, int error)
 {
 	amdxdna_io_stats_job_done(job->hwctx->client);
 	job->aie4_job_state = AIE4_JOB_STATE_DONE;
-	/*
-	 * Release the address-space reference taken at submit.  On SVA/IOMMU
-	 * platforms the device walks the submitter's page tables while the job
-	 * runs, so its mm must stay alive until completion.
-	 */
-	mmput_async(job->mm);
 	amdxdna_job_end(job, error);
 	kref_put(&job->refcnt, aie4_job_release);
 }
@@ -1925,17 +1919,6 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	INIT_LIST_HEAD(&job->aie4_job_list);
 
 	/*
-	 * Hold a reference on the submitter's address space until the job
-	 * completes (job_done): on SVA/IOMMU platforms the device walks the
-	 * submitter's page tables while the command runs.  Balanced with the
-	 * mmput_async() in job_done() and the mmput() on the failure paths below.
-	 */
-	if (!mmget_not_zero(job->mm)) {
-		XDNA_ERR(xdna, "Failed to get mm reference");
-		return -ESRCH;
-	}
-
-	/*
 	 * Wait until this job is at the head of the pending list before touching
 	 * the queue (see enqueue_pending_job).  Interruptible so a signal (app
 	 * exit/kill/^C) unwinds it and does not keep ctx teardown
@@ -2032,7 +2015,6 @@ job_failed:
 	amdxdna_job_end(job, ret);
 cancel_job:
 	cancel_pending_job(hwctx, job);
-	mmput(job->mm);
 	return ret;
 }
 
