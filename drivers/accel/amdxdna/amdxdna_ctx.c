@@ -845,6 +845,8 @@ void amdxdna_job_cleanup(struct amdxdna_sched_job *job)
 	amdxdna_arg_bos_put(job);
 	amdxdna_chain_bos_put(job);
 	amdxdna_gem_put_obj_async(job->cmd_bo);
+	/* Drop the address-space reference amdxdna_cmd_submit() took. */
+	mmput_async(job->mm);
 	mmdrop(job->mm);
 	/* A started job is released only after amdxdna_job_end(). */
 	WARN_ON(job->submitted);
@@ -929,11 +931,23 @@ int amdxdna_cmd_submit(struct amdxdna_client *client,
 	job->mm = current->mm;
 	mmgrab(job->mm);
 
+	/*
+	 * Hold a reference on the submitter's address space until the job is
+	 * released: the device works on the submitter's memory while the job
+	 * runs. Take it before the backend sees the job, so failing to get it
+	 * only fails the submission.
+	 */
+	if (!mmget_not_zero(job->mm)) {
+		XDNA_ERR(xdna, "Failed to get mm reference");
+		ret = -ESRCH;
+		goto unlock_srcu;
+	}
+
 	kref_init(&job->refcnt);
 
 	ret = xdna->dev_info->ops->cmd_submit(hwctx, job, seq);
 	if (ret)
-		goto unlock_srcu;
+		goto put_mm;
 
 	/*
 	 * The amdxdna_hwctx_destroy_rcu() will release hwctx and associated
@@ -944,6 +958,12 @@ int amdxdna_cmd_submit(struct amdxdna_client *client,
 
 	return 0;
 
+put_mm:
+	/*
+	 * Not the last mm_users reference: job->mm is current->mm, and the
+	 * submitting task holds its own until the ioctl returns.
+	 */
+	mmput(job->mm);
 unlock_srcu:
 	srcu_read_unlock(&client->hwctx_srcu, idx);
 	amdxdna_pm_suspend_put(xdna);
