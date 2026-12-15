@@ -1555,7 +1555,7 @@ static void aie4_job_release(struct kref *ref)
 	kfree(job);
 }
 
-static void job_done(struct amdxdna_sched_job *job)
+static void job_done(struct amdxdna_sched_job *job, int error)
 {
 	amdxdna_io_stats_job_done(job->hwctx->client);
 	job->aie4_job_state = AIE4_JOB_STATE_DONE;
@@ -1565,12 +1565,13 @@ static void job_done(struct amdxdna_sched_job *job)
 	 * runs, so its mm must stay alive until completion.
 	 */
 	mmput_async(job->mm);
+	amdxdna_job_end(job, error);
 	kref_put(&job->refcnt, aie4_job_release);
 }
 
 static void job_complete(struct amdxdna_sched_job *job)
 {
-	job_done(job);
+	job_done(job, 0);
 }
 
 /*
@@ -1602,7 +1603,7 @@ static void job_abort(struct amdxdna_sched_job *job)
 	 */
 	if (get_read_index(hwctx) <= job->seq)
 		update_read_index(hwctx, job->seq + 1);
-	job_done(job);
+	job_done(job, -ECANCELED);
 }
 
 /*
@@ -1622,7 +1623,7 @@ static void job_timeout(struct amdxdna_sched_job *job)
 
 	amdxdna_cmd_set_state(job->cmd_bo, ERT_CMD_STATE_TIMEOUT);
 	update_read_index(hwctx, job->seq + 1);
-	job_done(job);
+	job_done(job, -ETIMEDOUT);
 }
 
 static void job_worker(struct work_struct *work)
@@ -1748,7 +1749,7 @@ void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx)
  * gone. The caller aborts the jobs of a ctx that did not drain.
  *
  * A job attempt is started right before its first command is published,
- * and canceled if that command is not published, so this waits only for
+ * and ends at once if that command is not published, so this waits only for
  * jobs the hardware has or is about to have. The MMU notifier waits on
  * the same count, so a notifier that fires later in suspend or resume finds
  * nothing to wait for.
@@ -1979,13 +1980,13 @@ wait_ready:
 	 * never nested.
 	 *
 	 * The counters count submission attempts, by design. An attempt that
-	 * publishes nothing, after a disconnect below or a command that fails
-	 * validation, is canceled: it ends rather than being taken back out of
-	 * the submitted count, so that both counters only grow. The context
-	 * status then reports each canceled attempt as one more submission and
-	 * completion.
+	 * publishes nothing ends rather than being taken back out of the
+	 * submitted count, so that both counters only grow: after a disconnect
+	 * below it is canceled and the job is retried, after a command fails
+	 * validation the job is done with an error. The context status then
+	 * reports each such attempt as one more submission and completion.
 	 */
-	ret = amdxdna_hwctx_job_start(hwctx, job);
+	ret = amdxdna_job_start(job);
 	if (ret)
 		goto cancel_job;
 
@@ -1999,7 +2000,9 @@ wait_ready:
 		 * comes between this check and the publish.
 		 */
 		mutex_unlock(&hwctx->io_lock);
-		amdxdna_hwctx_job_end(hwctx);
+		ret = amdxdna_job_restart(job);
+		if (ret)
+			goto cancel_job;
 		goto wait_ready;
 	}
 
@@ -2022,11 +2025,11 @@ wait_ready:
 
 job_failed:
 	/*
-	 * Nothing was published: cancel this attempt rather than taking it
-	 * back out of the submitted count, so that both counters only grow
-	 * (see the start above). The job is freed when the ioctl fails.
+	 * Nothing was published: the job is done with an error rather than
+	 * taken back out of the submitted count, so that both counters only
+	 * grow (see the start above). It is freed when the ioctl fails.
 	 */
-	amdxdna_hwctx_job_end(hwctx);
+	amdxdna_job_end(job, ret);
 cancel_job:
 	cancel_pending_job(hwctx, job);
 	mmput(job->mm);

@@ -11,6 +11,7 @@
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_print.h>
 #include <linux/capability.h>
+#include <linux/dma-fence.h>
 #include <linux/xarray.h>
 
 #define CREATE_TRACE_POINTS
@@ -262,17 +263,57 @@ void amdxdna_client_wait_idle(struct amdxdna_client *client)
 		wait_event(hwctx->job_end_wq, amdxdna_hwctx_jobs_drained(hwctx));
 }
 
+struct amdxdna_fence {
+	struct dma_fence	base;
+	spinlock_t		lock; /* for base */
+	struct device		*dev;
+};
+
+static const char *amdxdna_fence_get_driver_name(struct dma_fence *fence)
+{
+	return KBUILD_MODNAME;
+}
+
+static const char *amdxdna_fence_get_timeline_name(struct dma_fence *fence)
+{
+	struct amdxdna_fence *xdna_fence = container_of(fence, struct amdxdna_fence, base);
+
+	return dev_name(xdna_fence->dev);
+}
+
+static const struct dma_fence_ops amdxdna_fence_ops = {
+	.get_driver_name = amdxdna_fence_get_driver_name,
+	.get_timeline_name = amdxdna_fence_get_timeline_name,
+};
+
+static struct dma_fence *amdxdna_fence_create(struct amdxdna_dev *xdna)
+{
+	struct amdxdna_fence *fence;
+
+	fence = kzalloc_obj(*fence);
+	if (!fence)
+		return NULL;
+
+	fence->dev = xdna->ddev.dev;
+	spin_lock_init(&fence->lock);
+	dma_fence_init(&fence->base, &amdxdna_fence_ops, &fence->lock,
+		       dma_fence_context_alloc(1), 0, 0);
+	return &fence->base;
+}
+
 /*
- * Start a submission attempt of @job on @hwctx: fault the ranges of the
+ * Start a submission attempt of @job on its context: fault the ranges of the
  * client's invalidated BOs back in and count the attempt, under notifier_lock,
  * so that an invalidation either is faulted back in here or waits for the
  * attempt to end. Returns with notifier_lock released and the attempt counted,
  * or an error with nothing counted. The caller then publishes the job under
- * its own lock, or ends the attempt with amdxdna_hwctx_job_end().
+ * its own lock, or ends the attempt with amdxdna_job_end() or
+ * amdxdna_job_restart().
  */
-int amdxdna_hwctx_job_start(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job)
+int amdxdna_job_start(struct amdxdna_sched_job *job)
 {
-	struct amdxdna_client *client = hwctx->client;
+	struct amdxdna_client *client = job->hwctx->client;
+	struct amdxdna_hwctx *hwctx = job->hwctx;
 	struct amdxdna_dev *xdna = client->xdna;
 	int ret;
 
@@ -294,16 +335,39 @@ int amdxdna_hwctx_job_start(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_jo
 }
 
 /*
- * End a job attempt started by amdxdna_hwctx_job_start(): the job has run and
- * is released, or the attempt is canceled before it reached the hardware,
- * because the job is retried or its submission fails. Called once per start.
+ * End the attempt of @job started by amdxdna_job_start(), whether the job
+ * completed, failed or never reached the hardware: signal its fence with
+ * @error, 0 for success, drop the job's reference to it, and count the end.
  */
-void amdxdna_hwctx_job_end(struct amdxdna_hwctx *hwctx)
+void amdxdna_job_end(struct amdxdna_sched_job *job, int error)
 {
+	struct amdxdna_hwctx *hwctx = job->hwctx;
+
+	if (error)
+		dma_fence_set_error(job->fence, error);
+	dma_fence_signal(job->fence);
+	dma_fence_put(job->fence);
+	job->fence = NULL;
+	job->submitted = false;
 	/* Pairs with the acquire in amdxdna_hwctx_jobs_drained(). */
 	smp_mb__before_atomic();
 	atomic64_inc(&hwctx->job_end_cnt);
 	wake_up(&hwctx->job_end_wq);
+}
+
+/*
+ * Cancel a started attempt of @job that reached no hardware, so that the job
+ * can be started again: end the attempt, which signals its fence with
+ * -ECANCELED, and give the job a new fence, as a fence is signaled only once.
+ * The new fence is allocated after the old one is signaled, so that reclaim
+ * does not wait on it. On failure the job has no fence and its submission
+ * must fail.
+ */
+int amdxdna_job_restart(struct amdxdna_sched_job *job)
+{
+	amdxdna_job_end(job, -ECANCELED);
+	job->fence = amdxdna_fence_create(job->hwctx->client->xdna);
+	return job->fence ? 0 : -ENOMEM;
 }
 
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client)
@@ -783,8 +847,8 @@ void amdxdna_job_cleanup(struct amdxdna_sched_job *job)
 	amdxdna_chain_bos_put(job);
 	amdxdna_gem_put_obj_async(job->cmd_bo);
 	mmdrop(job->mm);
-	WARN_ON(!job->submitted);
-	amdxdna_hwctx_job_end(job->hwctx);
+	/* A started job is released only after amdxdna_job_end(). */
+	WARN_ON(job->submitted);
 }
 
 int amdxdna_cmd_submit(struct amdxdna_client *client,
@@ -807,12 +871,18 @@ int amdxdna_cmd_submit(struct amdxdna_client *client,
 
 	job->drv_cmd = drv_cmd;
 
+	job->fence = amdxdna_fence_create(xdna);
+	if (!job->fence) {
+		ret = -ENOMEM;
+		goto free_job;
+	}
+
 	if (cmd_bo_hdl != AMDXDNA_INVALID_BO_HANDLE) {
 		job->cmd_bo = amdxdna_gem_get_obj(client, cmd_bo_hdl, AMDXDNA_BO_SHARE);
 		if (!job->cmd_bo) {
 			XDNA_ERR(xdna, "Failed to get cmd bo from %d", cmd_bo_hdl);
 			ret = -EINVAL;
-			goto free_job;
+			goto put_fence;
 		}
 
 		ret = amdxdna_cmd_bos_map(client, job);
@@ -827,7 +897,7 @@ int amdxdna_cmd_submit(struct amdxdna_client *client,
 		 */
 		XDNA_DBG(xdna, "Command BO handle required for user submission");
 		ret = -EINVAL;
-		goto free_job;
+		goto put_fence;
 	}
 
 	ret = amdxdna_arg_bos_lookup(client, job, arg_bo_hdls, arg_bo_cnt);
@@ -883,6 +953,8 @@ put_bos:
 cmd_put:
 	amdxdna_chain_bos_put(job);
 	amdxdna_gem_put_obj_async(job->cmd_bo);
+put_fence:
+	dma_fence_put(job->fence);
 free_job:
 	if (job->mm)
 		mmdrop(job->mm);
