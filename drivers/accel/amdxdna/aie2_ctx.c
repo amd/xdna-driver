@@ -497,10 +497,10 @@ out:
 /*
  * Send a job that aie2_cmd_submit() has already counted, under io_lock. Do not
  * add checks here that can reject the job, such as for its mm or the mailbox
- * channel: they belong in aie2_cmd_submit() before the job is counted, so that
- * they fail the submission rather than abort a job that was accepted. Building
- * the firmware request from the command can still fail here, as can the send
- * itself; such a job is aborted.
+ * channel: they belong in aie2_cmd_submit() before the job runs, so that they
+ * fail the submission, or cancel the attempt, rather than abort a job that was
+ * accepted. Building the firmware request from the command can still fail
+ * here, as can the send itself; such a job is aborted.
  */
 static void aie2_job_run(struct amdxdna_sched_job *job)
 {
@@ -793,9 +793,9 @@ int aie2_hwctx_init(struct amdxdna_hwctx *hwctx)
 		priv->cmd_buf[i] = abo;
 
 		/*
-		 * Map it now: the command list is built in it under notifier_lock
-		 * and io_lock, where creating a mapping could allocate memory and
-		 * deadlock against the MMU notifier.
+		 * Map it now: the command list is built in it under io_lock, where
+		 * creating a mapping could allocate memory and deadlock against
+		 * the MMU notifier.
 		 */
 		if (!amdxdna_gem_vmap(abo)) {
 			ret = -ENOMEM;
@@ -1311,48 +1311,51 @@ wait_unpause:
 	if (ret)
 		goto put_fence;
 
-	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->bo_invalid_list)) {
-		up_read(&xdna->notifier_lock);
-		ret = amdxdna_client_populate_ranges(client);
-		if (ret) {
-			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
-			goto put_fence;
-		}
-		down_read(&xdna->notifier_lock);
-	}
+	/*
+	 * Start the attempt: the job is counted from here, and running it takes
+	 * io_lock alone, so notifier_lock and io_lock are never nested.
+	 *
+	 * The counters count submission attempts, by design. An attempt that
+	 * runs nothing, after a pause or abort below, is canceled: it ends
+	 * rather than being taken back out of the submitted count, so that both
+	 * counters only grow. The context status then reports each canceled
+	 * attempt as one more submission and completion.
+	 */
+	ret = amdxdna_hwctx_job_start(hwctx, job);
+	if (ret)
+		goto put_fence;
 
 	mutex_lock(&hwctx->io_lock);
 	if (hwctx->priv->job_paused) {
-		/* Paused again since the wait above. */
+		/*
+		 * Paused since the wait above. The job is counted, so it must not
+		 * wait for the restart: cancel this attempt and wait again,
+		 * uncounted.
+		 */
 		mutex_unlock(&hwctx->io_lock);
-		up_read(&xdna->notifier_lock);
+		amdxdna_hwctx_job_end(hwctx);
 		goto wait_unpause;
 	}
 	/*
 	 * An unpaused context without a mailbox channel was aborted or failed
-	 * to restart. Fail the submit before the job is counted. The channel
+	 * to restart: cancel this attempt and fail the submit. The channel
 	 * cannot go away until io_lock is dropped, because stopping a context
 	 * pauses it first, so aie2_job_run() below still finds it.
 	 */
 	if (!hwctx->priv->mbox_chann) {
 		mutex_unlock(&hwctx->io_lock);
-		up_read(&xdna->notifier_lock);
+		amdxdna_hwctx_job_end(hwctx);
 		ret = -ENODEV;
 		goto put_fence;
 	}
 	job->seq = hwctx->priv->seq++;
 	if (job->drv_cmd)
 		kref_get(&job->drv_cmd->refcnt);
-	atomic64_inc(&hwctx->job_submit_cnt);
-	job->submitted = true;
 	*seq = job->seq;
 	drm_syncobj_add_point(hwctx->priv->syncobj, chain, job->aie2_job_fence, *seq);
 	aie2_job_run(job);
 	/* job may be freed now, do not access it */
 	mutex_unlock(&hwctx->io_lock);
-
-	up_read(&xdna->notifier_lock);
 
 	return 0;
 
