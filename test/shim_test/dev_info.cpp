@@ -308,6 +308,19 @@ binary_info binary_infos[] = {
     .flow = FULL_ELF,
   },
   {
+    .tag = "multi_uc",
+    .platform = true,
+    .revision_id = npu_any_revision_id,
+    .ip_name2idx = {
+      { "DPU:dpu", {0xffffffff} },
+    },
+    // Multi-CERT ELF spanning the whole array. Each CERT takes ifm, ofm, wts as
+    // consecutive arguments and the same ifm.bin/wts.bin, so every CERT's output
+    // must match ofm.bin.
+    .path = "local_shim_test_data/npu12/multi_uc/multi_uc.elf",
+    .flow = FULL_ELF,
+  },
+  {
     .tag = "bad_timeout",
     .platform = true,
     .revision_id = npu_any_revision_id,

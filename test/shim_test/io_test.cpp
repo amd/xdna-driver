@@ -845,6 +845,82 @@ TEST_elf_nop_full_col_io(device::id_type id, std::shared_ptr<device>& sdev, cons
   elf_io(id, sdev, arg, "nop_full_col", &flow);
 }
 
+/*
+ * Multi-CERT full-ELF run, one submission.  The "multi_uc" ELF has control code
+ * for several CERTs, so the command carries one ert_dpu_data per
+ * CERT and the driver sends it as an HSA indirect packet.
+ */
+void
+TEST_elf_multi_uc_io(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  static const flow_type flow = FULL_ELF;
+  elf_full_multi_uc_io_test_bo_set boset{sdev.get(), "multi_uc", &flow};
+  boset.run();
+}
+
+/*
+ * Partition placement (npu12, one partition per hw context).  Each case creates
+ * partitions pinned at { start_col, width } in order and expects either all to
+ * succeed or only the last to fail.  Every created partition must be reported
+ * at its column by aie_partition_info.  No ELF is needed, only the width.
+ */
+void
+TEST_partition(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  auto dev = sdev.get();
+  const uint32_t cols = device_query<query::aie_tiles_stats>(dev).cols;
+  if (cols < 12 || cols > 36) // cases use cols 4-11; T50 has 36
+    throw std::runtime_error("device column count outside [12, 36]");
+
+  struct partition { uint32_t start_col; uint32_t width; };
+  const struct {
+    const char *name;
+    std::vector<partition> parts;
+    bool last_fails;
+  } cases[] = {
+    { "full array at col 0",                 { {0, cols} },          false },
+    { "full array at col 4 does not fit",    { {4, cols} },          true },
+    { "4 wide at col 4",                     { {4, 4} },             false },
+    { "4 wide at col 4 + 8 wide at col 4",   { {4, 4}, {4, 8} },     true },
+    { "identical 4 wide at col 4 share",     { {4, 4}, {4, 4} },     false },
+    { "4 wide at col 4 + 4 wide at col 8",   { {4, 4}, {8, 4} },     false },
+  };
+
+  const auto me = static_cast<int64_t>(getpid());
+  for (const auto& c : cases) {
+    std::vector<std::unique_ptr<hwctx_handle>> ctxs;
+    std::string err;
+    for (const auto& p : c.parts) {
+      xrt::hw_context::qos_type qos{ {"gops", 100}, {"priority", 0x180}, {"start_col", p.start_col} };
+      try {
+        ctxs.push_back(dev->create_hw_context(p.width, qos, xrt::hw_context::access_mode::shared));
+      } catch (const std::exception& e) {
+        err = e.what();
+        break;
+      }
+    }
+
+    auto expected = c.parts.size() - (c.last_fails ? 1 : 0);
+    if (ctxs.size() < expected)
+      throw std::runtime_error(std::string(c.name) + ": create failed: " + err);
+    if (ctxs.size() > expected)
+      throw std::runtime_error(std::string(c.name) + ": last create succeeded, expected failure");
+
+    auto reported = device_query<query::aie_partition_info>(dev);
+    for (size_t i = 0; i < ctxs.size(); i++) {
+      const auto& p = c.parts[i];
+      bool found = false;
+      for (const auto& r : reported)
+        found |= (r.pid == me && r.metadata.id == std::to_string(ctxs[i]->get_slotidx()) &&
+                  r.start_col == p.start_col && r.num_cols == p.width);
+      if (!found)
+        throw std::runtime_error(std::string(c.name) + ": no partition reported at col " +
+          std::to_string(p.start_col) + " width " + std::to_string(p.width));
+    }
+    std::cout << "  " << c.name << ": OK" << (err.empty() ? "" : " (rejected: " + err + ")") << std::endl;
+  }
+}
+
 void
 TEST_preempt_elf_io(device::id_type id, std::shared_ptr<device>& sdev, const std::vector<uint64_t>& arg)
 {

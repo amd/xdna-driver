@@ -162,6 +162,32 @@ public:
   init_cmd(hw_ctx& hwctx, bool dump) override;
 };
 
+/*
+ * Full ELF with control code for several CERTs, run as one command carrying one
+ * ert_dpu_data per CERT. Each CERT gets its own ifm/wts/ofm BOs, loaded from the
+ * shared ifm.bin/wts.bin, and must produce ofm.bin.
+ */
+class elf_full_multi_uc_io_test_bo_set : public io_test_bo_set_base
+{
+public:
+  elf_full_multi_uc_io_test_bo_set(device *dev, const std::string& tag, const flow_type* flow = nullptr);
+
+  void
+  init_cmd(hw_ctx& hwctx, bool dump) override;
+
+  void
+  verify_result() override;
+
+private:
+  struct uc_bos {
+    io_test_bo ifm;
+    io_test_bo wts;
+    io_test_bo ofm;
+  };
+  std::vector<exec_buf::ctrl_code_col> m_ctrl_cols;
+  std::vector<uc_bos> m_uc_bos;
+};
+
 class elf_preempt_io_test_bo_set : public io_test_bo_set_base
 {
 public:

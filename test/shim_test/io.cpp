@@ -232,6 +232,26 @@ get_ofm_format(const std::string& config_file)
     return { conf["valid_bytes_per_section"], conf["section_size"], conf["total_size"] };
 }
 
+// Bytes of @ofm_p differing from @golden_p, counting only the valid bytes per
+// section described by @config_file, or all @sz bytes if there is none.
+size_t
+ofm_mismatch_count(const char* ofm_p, const char* golden_p, size_t sz, const std::string& config_file)
+{
+  auto [ valid_per_sec, sec_size, total_size ] = get_ofm_format(config_file);
+  if (total_size == 0)
+    valid_per_sec = sec_size = total_size = sz;
+  if (sec_size == 0)
+    throw std::runtime_error("ofm_format.ini: section_size cannot be zero");
+  size_t count = 0;
+  for (size_t i = 0; i < total_size; i += sec_size) {
+    for (size_t j = i; j < i + valid_per_sec && j < total_size; j++) {
+      if (ofm_p[j] != golden_p[j])
+        count++;
+    }
+  }
+  return count;
+}
+
 std::tuple<size_t, std::vector<char>>
 read_binary_file(const std::string& filename)
 {
@@ -662,6 +682,30 @@ elf_full_io_test_bo_set(device* dev, const std::string& tag, const flow_type* fl
   }
 }
 
+elf_full_multi_uc_io_test_bo_set::
+elf_full_multi_uc_io_test_bo_set(device* dev, const std::string& tag, const flow_type* flow)
+  : io_test_bo_set_base(dev, tag, flow)
+{
+  m_elf = xrt::elf(get_binary_path(dev, tag.c_str(), m_flow));
+  m_kernel_index = m_elf.get_handle()->get_ctrlcode_id(get_kernel_name(dev, tag.c_str(), m_flow));
+
+  m_ctrl_cols = exec_buf::get_ctrl_code_cols(m_elf, m_kernel_index);
+  if (m_ctrl_cols.size() < 2)
+    throw std::runtime_error("Expecting control code for multiple CERTs, got " +
+      std::to_string(m_ctrl_cols.size()));
+
+  alloc_cmd_bo(m_bo_array[IO_TEST_BO_CMD], m_dev);
+  alloc_ctrl_bo(m_bo_array[IO_TEST_BO_INSTRUCTION], m_dev,
+    exec_buf::get_ctrl_code_cols_size(m_ctrl_cols));
+
+  m_uc_bos.resize(m_ctrl_cols.size());
+  for (auto& ucbo : m_uc_bos) {
+    create_data_bo_from_file(ucbo.ifm, "ifm.bin", 0);
+    create_data_bo_from_file(ucbo.wts, "wts.bin", 0);
+    create_data_bo_from_file(ucbo.ofm, "ofm.bin", m_FLAG_NO_FILL);
+  }
+}
+
 elf_preempt_io_test_bo_set::
 elf_preempt_io_test_bo_set(device* dev, const std::string& tag, const flow_type* flow)
   : io_test_bo_set_base(dev, tag, flow)
@@ -1007,6 +1051,45 @@ init_cmd(hw_ctx& hwctx, bool dump)
 }
 
 void
+elf_full_multi_uc_io_test_bo_set::
+init_cmd(hw_ctx& hwctx, bool dump)
+{
+  auto& instr = *m_bo_array[IO_TEST_BO_INSTRUCTION].tbo.get();
+  exec_buf ebuf(*m_bo_array[IO_TEST_BO_CMD].tbo.get(), ERT_START_DPU);
+
+  xrt_core::cuidx_type cu_idx{0};
+  ebuf.set_cu_idx(cu_idx);
+
+  ebuf.add_ctrl_bo(instr, m_ctrl_cols);
+
+  ebuf.add_arg_64(3);
+  // Named add_arg_bo() binds every BO at the same slot, so bind each at its own.
+  const auto bind_arg = [&](io_test_bo& ibo, size_t arg_idx) {
+    auto& arg_bo = *ibo.tbo;
+    ebuf.add_ctrl_arg(std::to_string(arg_idx), arg_bo.paddr());
+    m_bo_array[IO_TEST_BO_CMD].tbo->get()->bind_at(arg_idx + 1, arg_bo.get(), 0, arg_bo.size());
+  };
+  for (size_t i = 0; i < m_uc_bos.size(); i++) {
+    auto& ucbo = m_uc_bos[i];
+    bind_arg(ucbo.ifm, 3 * i);
+    bind_arg(ucbo.ofm, 3 * i + 1);
+    bind_arg(ucbo.wts, 3 * i + 2);
+  }
+
+  if (dump)
+    ebuf.dump();
+
+  ebuf.patch_ctrl_code_cols(instr, m_elf, m_kernel_index);
+
+  for (auto& ucbo : m_uc_bos) {
+    for (auto ibo : { &ucbo.ifm, &ucbo.wts })
+      ibo->tbo->get()->sync(buffer_handle::direction::host2device, ibo->tbo->size(), 0);
+  }
+
+  io_test_bo_set_base::init_cmd(hwctx, dump);
+}
+
+void
 elf_preempt_io_test_bo_set::
 init_cmd(hw_ctx& hwctx, bool dump)
 {
@@ -1195,20 +1278,35 @@ verify_result()
   auto ofm_golden_p = reinterpret_cast<char*>(buf_ofm_golden.data());
   read_data_from_bin(m_local_data_path + "ofm.bin", 0, sz, reinterpret_cast<int*>(ofm_golden_p));
 
-  auto [ valid_per_sec, sec_size, total_size ] = get_ofm_format(m_local_data_path + "ofm_format.ini");
-  if (total_size == 0)
-    valid_per_sec = sec_size = total_size = sz;
-  if (sec_size == 0)
-    throw std::runtime_error("ofm_format.ini: section_size cannot be zero");
-  size_t count = 0;
-  for (size_t i = 0; i < total_size; i += sec_size) {
-    for (size_t j = i; j < i + valid_per_sec && j < total_size; j++) {
-      if (ofm_p[j] != ofm_golden_p[j])
-        count++;
-    }
-  }
+  auto count = ofm_mismatch_count(ofm_p, ofm_golden_p, sz, m_local_data_path + "ofm_format.ini");
   if (count)
     throw std::runtime_error(std::to_string(count) + " bytes result mismatch!!!");
+}
+
+void
+elf_full_multi_uc_io_test_bo_set::
+verify_result()
+{
+  auto cbo = m_bo_array[IO_TEST_BO_CMD].tbo.get();
+  auto cpkt = reinterpret_cast<ert_start_kernel_cmd *>(cbo->map());
+  if (cpkt->state != ERT_CMD_STATE_COMPLETED)
+    throw std::runtime_error(std::string("Command failed, state=") + std::to_string(cpkt->state));
+
+  auto sz = m_uc_bos[0].ofm.tbo->size();
+  std::vector<char> ofm_golden(sz);
+  read_data_from_bin(m_local_data_path + "ofm.bin", 0, sz, reinterpret_cast<int*>(ofm_golden.data()));
+
+  std::string err;
+  for (size_t i = 0; i < m_uc_bos.size(); i++) {
+    auto ofm = m_uc_bos[i].ofm.tbo;
+    ofm->get()->sync(buffer_handle::direction::device2host, sz, 0);
+    auto count = ofm_mismatch_count(reinterpret_cast<char*>(ofm->map()), ofm_golden.data(), sz,
+      m_local_data_path + "ofm_format.ini");
+    if (count)
+      err += " CERT " + std::to_string(m_ctrl_cols[i].uc_index) + ": " + std::to_string(count) + " bytes";
+  }
+  if (!err.empty())
+    throw std::runtime_error("Result mismatch," + err);
 }
 
 void

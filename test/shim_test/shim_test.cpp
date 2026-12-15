@@ -100,6 +100,7 @@ void TEST_shim_umq_ddr_memtile(device::id_type, std::shared_ptr<device>&, arg_ty
 void TEST_shim_umq_remote_barrier(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_elf_io(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_elf_nop_full_col_io(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_elf_multi_uc_io(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_preempt_elf_io(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_cmd_fence_host(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_cmd_fence_device(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1707,6 +1708,9 @@ std::vector<test_case> test_list {
   },
   test_case{ "partition test suite (npu12)", {},
     TEST_POSITIVE, {npu12}, {}, TEST_partition, {}
+  },
+  test_case{ "multi-CERT kernel run (HSA indirect packet) (npu12)", {},
+    TEST_POSITIVE, {npu12}, {}, TEST_elf_multi_uc_io, {}
   },
   test_case{ "Create and destroy devices", {},
     TEST_POSITIVE, {npu1, npu4, npu3, npu3vf, ve2, npu12}, {}, TEST_create_destroy_device, {}

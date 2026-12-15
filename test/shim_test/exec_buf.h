@@ -9,6 +9,7 @@
 #include "xrt/experimental/xrt_elf.h"
 #include "xrt/experimental/xrt_module.h"
 #include "core/common/api/module_int.h"
+#include "core/common/api/elf_int.h"
 
 #include "core/include/ert.h"
 #include "core/common/cuidx_type.h"
@@ -107,6 +108,69 @@ public:
     }
     default:
       throw std::runtime_error("Bad exec buf op code: " + std::to_string(m_op));
+    }
+
+    m_exec_buf_bo.get()->bind_at(ctrl_bo_slot, bo_ctrl.get(), 0, bo_ctrl.size());
+  }
+
+  /* Where one CERT's control code sits in a control BO shared by all CERTs. */
+  struct ctrl_code_col {
+    uint16_t uc_index;
+    size_t offset;
+    size_t size;
+  };
+
+  /*
+   * Layout of control code @ctrl_code_id with every column copied back to back,
+   * as patch_ctrl_code_cols() writes it. Columns without control code have no
+   * entry. The control BO must be at least get_ctrl_code_cols_size() bytes.
+   */
+  static std::vector<ctrl_code_col>
+  get_ctrl_code_cols(const xrt::elf& elf, uint32_t ctrl_code_id)
+  {
+    auto impl = elf.get_handle();
+    std::vector<ctrl_code_col> cols;
+    size_t offset = 0;
+    for (uint32_t col = 0; col < impl->get_column_count(ctrl_code_id); col++) {
+      auto size = impl->get_ctrlcode_col_size(ctrl_code_id, col);
+      if (size)
+        cols.push_back({ static_cast<uint16_t>(col), offset, size });
+      offset += size;
+    }
+    return cols;
+  }
+
+  static size_t
+  get_ctrl_code_cols_size(const std::vector<ctrl_code_col>& cols)
+  {
+    return cols.empty() ? 0 : cols.back().offset + cols.back().size;
+  }
+
+  /*
+   * Add one ert_dpu_data per CERT for an ERT_START_DPU command, all pointing
+   * into @bo_ctrl. With more than one CERT the driver sends the command as an
+   * HSA indirect packet. Must be called before any argument is added, since the
+   * arguments start after the last ert_dpu_data.
+   */
+  void
+  add_ctrl_bo(bo& bo_ctrl, const std::vector<ctrl_code_col>& cols)
+  {
+    if (m_op != ERT_START_DPU)
+      throw std::runtime_error("Expecting ERT_START_DPU op, got: " + std::to_string(m_op));
+    if (cols.empty())
+      throw std::runtime_error("No control code to add");
+    if (m_reg_idx)
+      throw std::runtime_error("Control code must be added before arguments");
+
+    auto dpu_data = get_ert_dpu_data(m_cmd_pkt);
+    auto chained = static_cast<uint16_t>(cols.size());
+    for (const auto& col : cols) {
+      dpu_data->instruction_buffer = bo_ctrl.paddr() + col.offset;
+      dpu_data->instruction_buffer_size = col.size;
+      dpu_data->uc_index = col.uc_index;
+      dpu_data->chained = --chained;
+      inc_pkt_count(sizeof(*dpu_data));
+      dpu_data++;
     }
 
     m_exec_buf_bo.get()->bind_at(ctrl_bo_slot, bo_ctrl.get(), 0, bo_ctrl.size());
@@ -246,6 +310,52 @@ public:
     xrt_core::module_int::patch(
       mod, reinterpret_cast<uint8_t*>(bo_ctrl.map()), instr_size, arglist, type, group_idx);
     bo_ctrl.get()->sync(buffer_handle::direction::host2device, instr_size, 0);
+  }
+
+  /*
+   * Multi-column version of patch_ctrl_code() for ctrltext, which only handles
+   * one column: copy every column of @ctrl_code_id into @bo_ctrl back to back
+   * and patch each named argument added so far. Patch offsets in the ELF are
+   * relative to that combined buffer.
+   */
+  void
+  patch_ctrl_code_cols(bo& bo_ctrl, const xrt::elf& elf, uint32_t ctrl_code_id)
+  {
+    auto impl = elf.get_handle();
+    auto base = reinterpret_cast<uint8_t*>(bo_ctrl.map());
+    size_t size = 0;
+    for (uint32_t col = 0; col < impl->get_column_count(ctrl_code_id); col++) {
+      auto col_size = impl->get_ctrlcode_col_size(ctrl_code_id, col);
+      if (size + col_size > bo_ctrl.size())
+        throw std::runtime_error("Control BO too small for control code");
+      impl->copy_ctrlcode_col(ctrl_code_id, col,
+        { reinterpret_cast<std::byte*>(base + size), col_size });
+      size += col_size;
+    }
+
+    auto configs = impl->get_patcher_configs(ctrl_code_id);
+    if (!configs)
+      throw std::runtime_error("No patch info for control code " + std::to_string(ctrl_code_id));
+
+    // Columns may locate each other's instruction stream via "control-code-<col>".
+    size_t offset = 0;
+    for (uint32_t col = 0; col < impl->get_column_count(ctrl_code_id); col++) {
+      auto it = configs->find(xrt_core::elf_patcher::generate_key_string(
+        "control-code-" + std::to_string(col), xrt_core::elf_patcher::buf_type::ctrltext));
+      if (it != configs->end())
+        xrt_core::elf_patcher::symbol_patcher::patch_symbol_raw(
+          base, size, bo_ctrl.paddr() + offset, it->second);
+      offset += impl->get_ctrlcode_col_size(ctrl_code_id, col);
+    }
+
+    for (auto& [arg_name, arg_addr] : m_ctrl_text_args) {
+      auto it = configs->find(xrt_core::elf_patcher::generate_key_string(
+        arg_name, xrt_core::elf_patcher::buf_type::ctrltext));
+      if (it == configs->end())
+        throw std::runtime_error("No patch site for control code argument " + arg_name);
+      xrt_core::elf_patcher::symbol_patcher::patch_symbol_raw(base, size, arg_addr, it->second);
+    }
+    bo_ctrl.get()->sync(buffer_handle::direction::host2device, size, 0);
   }
 
 private:
