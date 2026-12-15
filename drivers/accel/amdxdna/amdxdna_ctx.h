@@ -208,7 +208,7 @@ struct amdxdna_hwctx {
 
 	/*
 	 * Job submission attempts started and ended on this ctx, by
-	 * amdxdna_hwctx_job_start() and amdxdna_hwctx_job_end(). Both only
+	 * amdxdna_job_start() and amdxdna_job_end(). Both only
 	 * grow; they are equal when no attempt is in flight.
 	 */
 	atomic64_t			job_submit_cnt;
@@ -249,7 +249,7 @@ static inline bool amdxdna_hwctx_jobs_drained(struct amdxdna_hwctx *hwctx)
 {
 	/*
 	 * Read the end count first: an attempt is counted as started before it
-	 * is counted as ended (amdxdna_hwctx_job_end()), so an end count read
+	 * is counted as ended (amdxdna_job_end()), so an end count read
 	 * before the start count never makes a busy ctx look drained.
 	 */
 	u64 ended = atomic64_read_acquire(&hwctx->job_end_cnt);
@@ -271,10 +271,6 @@ struct amdxdna_drv_cmd {
 };
 
 union amdxdna_job_priv {
-	/* aie2 kernel submission */
-	struct {
-		struct dma_fence	*fence;
-	} aie2;
 	/* aie4 kernel submission: queue linkage + job state */
 	struct {
 		struct list_head	list;
@@ -286,9 +282,11 @@ struct amdxdna_sched_job {
 	struct kref		refcnt;
 	struct amdxdna_hwctx	*hwctx;
 	struct mm_struct	*mm;
-	/* set after job_submit_cnt is incremented; for validation only */
+	/* set between amdxdna_job_start() and amdxdna_job_end(); for validation only */
 	bool			submitted;
 	u64			seq;
+	/* Created at submission, signaled and released by amdxdna_job_end() */
+	struct dma_fence	*fence;
 	struct amdxdna_drv_cmd	*drv_cmd;
 	struct amdxdna_gem_obj	*cmd_bo;
 	/*
@@ -303,7 +301,6 @@ struct amdxdna_sched_job {
 	struct drm_gem_object	*bos[] __counted_by(bo_cnt);
 };
 
-#define aie2_job_fence       priv.aie2.fence
 #define aie4_job_list        priv.aie4.list
 #define aie4_job_state       priv.aie4.state
 
@@ -372,8 +369,9 @@ int amdxdna_cmd_set_error(struct amdxdna_gem_obj *abo,
 void amdxdna_job_cleanup(struct amdxdna_sched_job *job);
 bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client);
 void amdxdna_client_wait_idle(struct amdxdna_client *client);
-int amdxdna_hwctx_job_start(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job);
-void amdxdna_hwctx_job_end(struct amdxdna_hwctx *hwctx);
+int amdxdna_job_start(struct amdxdna_sched_job *job);
+void amdxdna_job_end(struct amdxdna_sched_job *job, int error);
+int amdxdna_job_restart(struct amdxdna_sched_job *job);
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client);
 int amdxdna_hwctx_walk(struct amdxdna_client *client, void *arg,
 		       bool (*filter)(struct amdxdna_hwctx *hwctx, void *arg),
