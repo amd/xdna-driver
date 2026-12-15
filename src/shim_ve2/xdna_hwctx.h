@@ -88,6 +88,9 @@ public:
   std::shared_ptr<xdna_aie_array>
   get_aie_array();
 
+  void*
+  get_aie_dev() override;
+
   device_xdna*
   get_device();
 

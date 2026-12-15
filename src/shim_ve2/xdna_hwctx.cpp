@@ -349,6 +349,16 @@ get_aie_array()
   return m_aie_array;
 }
 
+void*
+xdna_hwctx::
+get_aie_dev()
+{
+  auto arr = get_aie_array();
+  if (!arr)
+    throw xrt_core::error(-EINVAL, "No AIE present in hw_context");
+  return arr->get_dev();
+}
+
 xdna_hwctx::slot_id
 xdna_hwctx::
 get_slotidx() const
