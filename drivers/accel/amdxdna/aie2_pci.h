@@ -103,7 +103,7 @@ struct amdxdna_hwctx_priv {
 
 	/* Per-hwctx starvation detection. Accessed under dev_lock. */
 	u64				starvation_last_submit_cnt;
-	u64				starvation_last_free_cnt;
+	u64				starvation_last_end_cnt;
 	bool				starvation_priority_boosted;
 
 	/* Solver holds columns for this hwctx. Accessed under dev_lock. */

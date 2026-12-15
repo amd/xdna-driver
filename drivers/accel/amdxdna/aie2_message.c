@@ -406,7 +406,7 @@ int aie2_create_context(struct amdxdna_dev_hdl *ndev, struct amdxdna_hwctx *hwct
 	ndev->hwctx_num++;
 
 	hwctx->priv->starvation_last_submit_cnt = 0;
-	hwctx->priv->starvation_last_free_cnt = 0;
+	hwctx->priv->starvation_last_end_cnt = 0;
 	hwctx->priv->starvation_priority_boosted = false;
 
 	XDNA_DBG(xdna, "Mailbox channel irq: %d, msix_id: %d", ret, resp.msix_id);

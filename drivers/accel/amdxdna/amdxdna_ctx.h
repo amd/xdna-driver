@@ -206,9 +206,14 @@ struct amdxdna_hwctx {
 	struct amdxdna_hwctx_param_config_cu *cus;
 	u32				syncobj_hdl;
 
+	/*
+	 * Job submission attempts started and ended on this ctx, by
+	 * amdxdna_hwctx_job_start() and amdxdna_hwctx_job_end(). Both only
+	 * grow; they are equal when no attempt is in flight.
+	 */
 	atomic64_t			job_submit_cnt;
-	atomic64_t			job_free_cnt ____cacheline_aligned_in_smp;
-	wait_queue_head_t		job_free_wq;
+	atomic64_t			job_end_cnt ____cacheline_aligned_in_smp;
+	wait_queue_head_t		job_end_wq;
 
 	/* Saved core dump, captured automatically on timeout if device auto_coredump is set. */
 	char				*coredump;
@@ -221,7 +226,7 @@ amdxdna_hwctx_report_state(struct amdxdna_hwctx *hwctx,
 	u64 s, c;
 
 	/* Read completions first: avoid stale-submit false idle on concurrent submit. */
-	c = atomic64_read(&hwctx->job_free_cnt);
+	c = atomic64_read(&hwctx->job_end_cnt);
 	s = atomic64_read(&hwctx->job_submit_cnt);
 	if (submitted)
 		*submitted = s;
@@ -232,10 +237,10 @@ amdxdna_hwctx_report_state(struct amdxdna_hwctx *hwctx,
 }
 
 /*
- * True once every job counted on @hwctx is freed. Unlike
+ * True once every job attempt started on @hwctx has ended. Unlike
  * amdxdna_hwctx_report_state(), which reports a ctx without a fw context as
  * idle, this counts the jobs of such a ctx too: it may still have counted
- * jobs, as AIE4 destroys the fw context before its job worker frees the jobs
+ * jobs, as AIE4 destroys the fw context before its job worker ends the jobs
  * left on it. The MMU notifier waits for this, and so does suspend before it
  * destroys the fw context. Runs as a wait_event() condition, so it must not
  * sleep.
@@ -243,22 +248,13 @@ amdxdna_hwctx_report_state(struct amdxdna_hwctx *hwctx,
 static inline bool amdxdna_hwctx_jobs_drained(struct amdxdna_hwctx *hwctx)
 {
 	/*
-	 * Read completions first: a job is counted as submitted before it is
-	 * counted as freed (amdxdna_hwctx_job_freed()), so a freed count read
-	 * before the submitted count never makes a busy ctx look drained.
+	 * Read the end count first: an attempt is counted as started before it
+	 * is counted as ended (amdxdna_hwctx_job_end()), so an end count read
+	 * before the start count never makes a busy ctx look drained.
 	 */
-	u64 freed = atomic64_read_acquire(&hwctx->job_free_cnt);
+	u64 ended = atomic64_read_acquire(&hwctx->job_end_cnt);
 
-	return atomic64_read(&hwctx->job_submit_cnt) == freed;
-}
-
-/* Count a job of @hwctx as freed, after it was counted as submitted. */
-static inline void amdxdna_hwctx_job_freed(struct amdxdna_hwctx *hwctx)
-{
-	/* Pairs with the acquire in amdxdna_hwctx_jobs_drained(). */
-	smp_mb__before_atomic();
-	atomic64_inc(&hwctx->job_free_cnt);
-	wake_up(&hwctx->job_free_wq);
+	return atomic64_read(&hwctx->job_submit_cnt) == ended;
 }
 
 enum amdxdna_job_opcode {
@@ -376,6 +372,8 @@ int amdxdna_cmd_set_error(struct amdxdna_gem_obj *abo,
 void amdxdna_job_cleanup(struct amdxdna_sched_job *job);
 bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client);
 void amdxdna_client_wait_idle(struct amdxdna_client *client);
+int amdxdna_hwctx_job_start(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job);
+void amdxdna_hwctx_job_end(struct amdxdna_hwctx *hwctx);
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client);
 int amdxdna_hwctx_walk(struct amdxdna_client *client, void *arg,
 		       bool (*filter)(struct amdxdna_hwctx *hwctx, void *arg),
