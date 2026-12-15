@@ -259,7 +259,51 @@ void amdxdna_client_wait_idle(struct amdxdna_client *client)
 	unsigned long hwctx_id;
 
 	amdxdna_for_each_hwctx(client, hwctx_id, hwctx)
-		wait_event(hwctx->job_free_wq, amdxdna_hwctx_jobs_drained(hwctx));
+		wait_event(hwctx->job_end_wq, amdxdna_hwctx_jobs_drained(hwctx));
+}
+
+/*
+ * Start a submission attempt of @job on @hwctx: fault the ranges of the
+ * client's invalidated BOs back in and count the attempt, under notifier_lock,
+ * so that an invalidation either is faulted back in here or waits for the
+ * attempt to end. Returns with notifier_lock released and the attempt counted,
+ * or an error with nothing counted. The caller then publishes the job under
+ * its own lock, or ends the attempt with amdxdna_hwctx_job_end().
+ */
+int amdxdna_hwctx_job_start(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job)
+{
+	struct amdxdna_client *client = hwctx->client;
+	struct amdxdna_dev *xdna = client->xdna;
+	int ret;
+
+	down_read(&xdna->notifier_lock);
+	while (!list_empty(&client->bo_invalid_list)) {
+		up_read(&xdna->notifier_lock);
+		ret = amdxdna_client_populate_ranges(client);
+		if (ret) {
+			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
+			return ret;
+		}
+		down_read(&xdna->notifier_lock);
+	}
+	atomic64_inc(&hwctx->job_submit_cnt);
+	job->submitted = true;
+	up_read(&xdna->notifier_lock);
+
+	return 0;
+}
+
+/*
+ * End a job attempt started by amdxdna_hwctx_job_start(): the job has run and
+ * is released, or the attempt is canceled before it reached the hardware,
+ * because the job is retried or its submission fails. Called once per start.
+ */
+void amdxdna_hwctx_job_end(struct amdxdna_hwctx *hwctx)
+{
+	/* Pairs with the acquire in amdxdna_hwctx_jobs_drained(). */
+	smp_mb__before_atomic();
+	atomic64_inc(&hwctx->job_end_cnt);
+	wake_up(&hwctx->job_end_wq);
 }
 
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client)
@@ -347,8 +391,8 @@ int amdxdna_drm_create_hwctx_ioctl(struct drm_device *dev, void *data, struct dr
 	hwctx->id = ret;
 
 	atomic64_set(&hwctx->job_submit_cnt, 0);
-	atomic64_set(&hwctx->job_free_cnt, 0);
-	init_waitqueue_head(&hwctx->job_free_wq);
+	atomic64_set(&hwctx->job_end_cnt, 0);
+	init_waitqueue_head(&hwctx->job_end_wq);
 
 	/* Publish into the per-client map; submit/wait/etc. look up here. */
 	ret = xa_err(xa_store(&client->hwctx_xa, hwctx->id, hwctx, GFP_KERNEL));
@@ -740,7 +784,7 @@ void amdxdna_job_cleanup(struct amdxdna_sched_job *job)
 	amdxdna_gem_put_obj_async(job->cmd_bo);
 	mmdrop(job->mm);
 	WARN_ON(!job->submitted);
-	amdxdna_hwctx_job_freed(job->hwctx);
+	amdxdna_hwctx_job_end(job->hwctx);
 }
 
 int amdxdna_cmd_submit(struct amdxdna_client *client,

@@ -560,7 +560,7 @@ void aie4_hwctx_destroy(struct amdxdna_hwctx *hwctx, enum aie4_hwctx_flags flags
 
 	/*
 	 * On a non-reset teardown (NORMAL suspend, after aie4_hwctx_drain() saw
-	 * every job freed), cancel the worker so it does not run on the destroyed
+	 * every job end), cancel the worker so it does not run on the destroyed
 	 * ctx.
 	 *
 	 * On a reset (ERROR/DISCONNECT, has_reset set) do NOT cancel the worker:
@@ -929,7 +929,7 @@ void aie4_hwctx_fini(struct amdxdna_hwctx *hwctx)
 
 	/* No job is left: aborted by aie4_hwctx_abort(), or never submitted. */
 	drm_WARN_ON(&xdna->ddev, atomic64_read(&hwctx->job_submit_cnt) !=
-		    atomic64_read(&hwctx->job_free_cnt));
+		    atomic64_read(&hwctx->job_end_cnt));
 
 	/*
 	 * Destroy the fw context and partition unless aie4_hwctx_abort() already
@@ -1747,9 +1747,9 @@ void aie4_hwctx_wait_for_running(struct amdxdna_hwctx *hwctx)
  * and a reset that never comes, for example because the management channel is
  * gone. The caller aborts the jobs of a ctx that did not drain.
  *
- * A job is counted right before its first command is published, and
- * counted as freed if that command is not published, so this waits only
- * for jobs the hardware has or is about to have. The MMU notifier waits on
+ * A job attempt is started right before its first command is published,
+ * and canceled if that command is not published, so this waits only for
+ * jobs the hardware has or is about to have. The MMU notifier waits on
  * the same count, so a notifier that fires later in suspend or resume finds
  * nothing to wait for.
  */
@@ -1767,7 +1767,7 @@ bool aie4_hwctx_drain(struct amdxdna_hwctx *hwctx, unsigned long deadline)
 
 	timeout = max_t(long, (long)(deadline - jiffies), 0);
 	mutex_unlock(&xdna->dev_lock);
-	drained = wait_event_timeout(hwctx->job_free_wq, amdxdna_hwctx_jobs_drained(hwctx),
+	drained = wait_event_timeout(hwctx->job_end_wq, amdxdna_hwctx_jobs_drained(hwctx),
 				     timeout) > 0;
 	mutex_lock(&xdna->dev_lock);
 
@@ -1973,43 +1973,33 @@ wait_ready:
 	if (ret && ret != -EAGAIN)
 		goto cancel_job;
 
-	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->bo_invalid_list)) {
-		up_read(&xdna->notifier_lock);
-		ret = amdxdna_client_populate_ranges(client);
-		if (ret) {
-			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
-			goto cancel_job;
-		}
-		down_read(&xdna->notifier_lock);
-	}
-
 	/*
-	 * Count the job under notifier_lock, so that an invalidation either is
-	 * faulted back in above or waits for the job. Publishing it to the
-	 * hardware takes io_lock alone, so the two locks are never nested.
+	 * Start the attempt: the job is counted from here, and publishing it
+	 * to the hardware takes io_lock alone, so notifier_lock and io_lock are
+	 * never nested.
 	 *
 	 * The counters count submission attempts, by design. An attempt that
 	 * publishes nothing, after a disconnect below or a command that fails
-	 * validation, is counted as freed rather than taken back out of the
-	 * submitted count, so that both counters only grow. The context status
-	 * then reports each such attempt as one more submission and completion.
+	 * validation, is canceled: it ends rather than being taken back out of
+	 * the submitted count, so that both counters only grow. The context
+	 * status then reports each canceled attempt as one more submission and
+	 * completion.
 	 */
-	atomic64_inc(&hwctx->job_submit_cnt);
-	job->submitted = true;
-	up_read(&xdna->notifier_lock);
+	ret = amdxdna_hwctx_job_start(hwctx, job);
+	if (ret)
+		goto cancel_job;
 
 	mutex_lock(&hwctx->io_lock);
 	if (!aie4_hwctx_connected(hwctx) || !hsa_queue_has_slot(hwctx)) {
 		/*
 		 * Disconnected since the wait above. The job is counted, so it
-		 * must not wait for the recreate: count this attempt as freed
-		 * and wait again, uncounted; the next attempt is counted anew
-		 * (see above). A disconnect unlinks cert_comp under io_lock, so
-		 * none comes between this check and the publish.
+		 * must not wait for the recreate: cancel this attempt and wait
+		 * again, uncounted; the next attempt is started anew (see
+		 * above). A disconnect unlinks cert_comp under io_lock, so none
+		 * comes between this check and the publish.
 		 */
 		mutex_unlock(&hwctx->io_lock);
-		amdxdna_hwctx_job_freed(hwctx);
+		amdxdna_hwctx_job_end(hwctx);
 		goto wait_ready;
 	}
 
@@ -2032,12 +2022,11 @@ wait_ready:
 
 job_failed:
 	/*
-	 * Nothing was published: the job is freed when the ioctl fails. Count
-	 * this attempt as freed rather than taking it back out of the
-	 * submitted count, so that both counters only grow (see the count
-	 * above).
+	 * Nothing was published: cancel this attempt rather than taking it
+	 * back out of the submitted count, so that both counters only grow
+	 * (see the start above). The job is freed when the ioctl fails.
 	 */
-	amdxdna_hwctx_job_freed(hwctx);
+	amdxdna_hwctx_job_end(hwctx);
 cancel_job:
 	cancel_pending_job(hwctx, job);
 	mmput(job->mm);

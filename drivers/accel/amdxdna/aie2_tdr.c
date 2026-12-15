@@ -32,7 +32,7 @@
 
 static int aie2_tdr_hwctx_pending(struct amdxdna_hwctx *hwctx, void *arg)
 {
-	if (atomic64_read(&hwctx->job_submit_cnt) > atomic64_read(&hwctx->job_free_cnt))
+	if (atomic64_read(&hwctx->job_submit_cnt) > atomic64_read(&hwctx->job_end_cnt))
 		return 1;
 
 	return 0;
@@ -134,25 +134,25 @@ static int aie2_tdr_resume_hwctx(struct amdxdna_hwctx *hwctx, void *arg)
 static int aie2_hwctx_starvation_detect_and_recover(struct amdxdna_hwctx *hwctx, void *arg)
 {
 	struct amdxdna_dev *xdna = hwctx->client->xdna;
-	u64 submit_cnt, free_cnt;
+	u64 submit_cnt, end_cnt;
 
 	/* Realtime contexts cannot be preempted; no starvation possible. */
 	if (hwctx->qos.priority == AMDXDNA_QOS_REALTIME_PRIORITY)
 		return 0;
 
 	submit_cnt = atomic64_read(&hwctx->job_submit_cnt);
-	free_cnt = atomic64_read(&hwctx->job_free_cnt);
+	end_cnt = atomic64_read(&hwctx->job_end_cnt);
 
 	/*
 	 * Best-effort starvation detection: no completions since the last
-	 * interval (free_cnt unchanged) AND jobs were already outstanding at
-	 * the last snapshot (last_submit_cnt > last_free_cnt). This avoids
+	 * interval (end_cnt unchanged) AND jobs were already outstanding at
+	 * the last snapshot (last_submit_cnt > last_end_cnt). This avoids
 	 * false positives when a burst of new submissions arrives just before
 	 * the interval fires. Boosting a hung job to realtime is harmless —
 	 * it does not prevent TDR from recovering it.
 	 */
-	if (free_cnt == hwctx->priv->starvation_last_free_cnt &&
-	    hwctx->priv->starvation_last_submit_cnt > hwctx->priv->starvation_last_free_cnt) {
+	if (end_cnt == hwctx->priv->starvation_last_end_cnt &&
+	    hwctx->priv->starvation_last_submit_cnt > hwctx->priv->starvation_last_end_cnt) {
 		if (!hwctx->priv->starvation_priority_boosted) {
 			/* Best-effort: mark boosted regardless of return value.
 			 * A failed boost is harmless — TDR will recover a hung ctx.
@@ -171,7 +171,7 @@ static int aie2_hwctx_starvation_detect_and_recover(struct amdxdna_hwctx *hwctx,
 			hwctx->priv->starvation_priority_boosted = false;
 		}
 		hwctx->priv->starvation_last_submit_cnt = submit_cnt;
-		hwctx->priv->starvation_last_free_cnt = free_cnt;
+		hwctx->priv->starvation_last_end_cnt = end_cnt;
 	}
 
 	return 0;

@@ -307,7 +307,7 @@ aie2_sched_notify(struct amdxdna_sched_job *job)
 
 	trace_xdna_job_queue(job->hwctx->name, job->seq,
 			     atomic64_read(&job->hwctx->job_submit_cnt) -
-			     atomic64_read(&job->hwctx->job_free_cnt) - 1, "job complete");
+			     atomic64_read(&job->hwctx->job_end_cnt) - 1, "job complete");
 
 	if (job->cmd_bo) {
 		switch (amdxdna_cmd_get_state(job->cmd_bo)) {
@@ -544,7 +544,7 @@ static void aie2_job_run(struct amdxdna_sched_job *job)
 	aie2_tdr_signal(hwctx->client->xdna);
 	trace_xdna_job_queue(hwctx->name, seq,
 			     atomic64_read(&hwctx->job_submit_cnt) -
-			     atomic64_read(&hwctx->job_free_cnt) + 1, "sent to device");
+			     atomic64_read(&hwctx->job_end_cnt) + 1, "sent to device");
 	return;
 
 fail:
@@ -899,7 +899,7 @@ void aie2_hwctx_fini(struct amdxdna_hwctx *hwctx)
 	XDNA_DBG(xdna, "%s sequence number %lld", hwctx->name, hwctx->priv->seq);
 	/* No job is left: aborted by aie2_hwctx_abort(), or never submitted. */
 	drm_WARN_ON(&xdna->ddev, atomic64_read(&hwctx->job_submit_cnt) !=
-		    atomic64_read(&hwctx->job_free_cnt));
+		    atomic64_read(&hwctx->job_end_cnt));
 
 	/* Request fw to destroy hwctx, unless aie2_hwctx_abort() already did */
 	aie2_release_resource(hwctx);
