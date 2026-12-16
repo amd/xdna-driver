@@ -51,29 +51,43 @@ static bool amdxdna_vma_is_secretmem(struct vm_area_struct *vma)
  * (the kernel_mode_submission debugfs knob cleared, a debug mode), user space
  * rings the doorbell itself and nothing makes the range present: user pointer
  * BOs are not supported there.
+ *
+ * The range may span several VMAs, as long as they cover it with no hole and
+ * map the same memory: one file, or anonymous memory. A VMM builds a guest
+ * buffer that way, by mremap()ing the guest memory slices that back it next
+ * to each other. It is writable only if all of them are.
  */
 static int amdxdna_ubuf_hmm_register(struct amdxdna_client *client,
 				     struct amdxdna_gem_obj *abo,
 				     struct amdxdna_drm_va_entry *va_ent)
 {
+	unsigned long addr, end = va_ent->vaddr + va_ent->len;
 	struct vm_area_struct *vma;
+	struct file *file = NULL;
+	bool writable = true, pfnmap = false;
 	int ret;
 
 	mmap_write_lock(client->mm);
-	vma = find_vma(client->mm, va_ent->vaddr);
-	if (!vma || vma->vm_start > va_ent->vaddr ||
-	    vma->vm_end - va_ent->vaddr < va_ent->len) {
-		ret = -EINVAL;
-		goto unlock;
-	}
-	if (amdxdna_vma_is_secretmem(vma)) {
-		ret = -EFAULT;
-		goto unlock;
+	for (addr = va_ent->vaddr; addr < end; addr = vma->vm_end) {
+		vma = vma_lookup(client->mm, addr);
+		if (!vma || (addr != va_ent->vaddr && vma->vm_file != file)) {
+			ret = -EINVAL;
+			goto unlock;
+		}
+		if (amdxdna_vma_is_secretmem(vma)) {
+			ret = -EFAULT;
+			goto unlock;
+		}
+		file = vma->vm_file;
+		if (!(vma->vm_flags & VM_WRITE))
+			writable = false;
+		if (vma->vm_flags & (VM_PFNMAP | VM_IO))
+			pfnmap = true;
 	}
 
 	ret = amdxdna_hmm_register(abo, client->mm, va_ent->vaddr, va_ent->len,
-				   vma->vm_flags & VM_WRITE);
-	if (!ret && !(vma->vm_flags & (VM_PFNMAP | VM_IO)))
+				   writable);
+	if (!ret && !pfnmap)
 		amdxdna_mark_map_invalid(abo);
 
 unlock:
