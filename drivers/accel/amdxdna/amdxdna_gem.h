@@ -58,8 +58,8 @@ struct amdxdna_mem {
 	unsigned long			nr_pages;
 	/*
 	 * Pages borrowed from a Xen foreign (privcmd) mapping's page array, not
-	 * pinned; they must not be unpinned on free. Not set while Xen foreign
-	 * mappings are not supported as user pointer BOs.
+	 * pinned; they must not be unpinned on free, see
+	 * amdxdna_ubuf_borrow_foreign().
 	 */
 	bool				foreign;
 	struct mm_struct		*mm;
