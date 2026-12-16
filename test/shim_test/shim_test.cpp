@@ -1875,7 +1875,7 @@ std::vector<test_case> test_list {
     TEST_NEGATIVE, {npu1, npu4, npu3, npu3vf, npu12}, {amdxdna}, TEST_write_to_readonly_uptr_bo, {}
   },
   test_case{ "df_bw 1GB shim DMA loopback", {},
-    TEST_POSITIVE, {npu4, npu3, npu3vf}, {}, TEST_df_bw, {}
+    TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {}, TEST_df_bw, {}
   },
   test_case{ "ctx_switch_hysteresis_us: set/get round-trip", {},
     TEST_POSITIVE, {npu3, npu12}, {}, TEST_ctx_hysteresis_set_get, {}
