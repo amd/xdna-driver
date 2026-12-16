@@ -145,6 +145,7 @@ binary_info binary_infos[] = {
       { "DPU:aie4_ubm", {0xffffffff} },
     },
     .path = "local_shim_test_data/npu3/df_bw/df_bw.elf",
+    .extra = { {"buf_size", "0x3ffc0000"} },
     .flow = FULL_ELF,
   },
   {
@@ -318,6 +319,18 @@ binary_info binary_infos[] = {
     // consecutive arguments and the same ifm.bin/wts.bin, so every CERT's output
     // must match ofm.bin.
     .path = "local_shim_test_data/npu12/multi_uc/multi_uc.elf",
+    .flow = FULL_ELF,
+  },
+  {
+    .tag = "df_bw",
+    .platform = true,
+    .revision_id = npu_any_revision_id,
+    .ip_name2idx = {
+      { "DPU:test", {0xffffffff} },
+    },
+    // Each buffer is moved by 48 shim BDs of 0x1560000 bytes, 0x40200000 in all.
+    .path = "local_shim_test_data/npu12/df_bw/df_bw.elf",
+    .extra = { {"buf_size", "0x40200000"} },
     .flow = FULL_ELF,
   },
   {

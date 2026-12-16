@@ -107,7 +107,8 @@ public:
   df_bw_elf_io_test_bo_set(device *dev)
     : io_test_bo_set_base(dev, df_bw_tag, &s_flow)
   {
-    constexpr size_t buf_size = 0x3ffc0000UL;  // ~1023.75 MB
+    const auto& info = get_binary_info(dev, df_bw_tag, &s_flow);
+    size_t buf_size = std::stoul(info.extra.at("buf_size"), nullptr, 0);
     m_elf = xrt::elf(get_binary_path(dev, df_bw_tag, &s_flow));
     try {
       auto kname = get_kernel_name(dev, df_bw_tag, &s_flow);
