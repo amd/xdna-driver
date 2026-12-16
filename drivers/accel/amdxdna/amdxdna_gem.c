@@ -16,6 +16,7 @@
 #include <linux/iosys-map.h>
 #include <linux/hmm.h>
 #include <linux/pagemap.h>
+#include <linux/sched/signal.h>
 #include <linux/swap.h>
 #include <linux/vmalloc.h>
 
@@ -1842,10 +1843,68 @@ static int amdxdna_hmm_range_fault(struct hmm_range *range)
 }
 
 /*
- * Fault the invalid ranges of @abo in. Each range has HMM_RANGE_DEFAULT_TIMEOUT
- * from its first fault: it is faulted in again while an invalidation undoes its
- * fault, or changes it before it is marked valid, and fails with -ETIME once
- * that time has passed. A range munmap()ed meanwhile is skipped, as the scan
+ * The NPU does not snoop the CPU caches (aie2). Pages hmm_range_fault() has just
+ * put in the range may have been written by the kernel with the CPU: zeroed for
+ * a new anonymous page, copied to break copy-on-write after fork(), migrated,
+ * collapsed into a huge page, or decompressed on swap-in. Their data can still
+ * sit in dirty cache lines, so the device would read stale memory, and a later
+ * flush by user space would write those lines over the device's results. Write
+ * them back before the device uses the pages. User space cannot do it: the
+ * pages are replaced behind its back, after its last sync.
+ *
+ * The pages are the ones hmm_range_fault() stored in @range->hmm_pfns, which
+ * holds no reference on them. They stay in the range, and so cannot be freed,
+ * only as long as no invalidation runs: amdxdna_hmm_invalidate() takes
+ * notifier_lock for writing before any of them is unmapped. So they are
+ * flushed with notifier_lock held, for reading is enough, once
+ * mmu_interval_read_retry() has shown that the range was not invalidated since
+ * the fault: -EAGAIN if it was, for the caller to fault it in again. The whole
+ * range is flushed under one hold; an invalidation of any range waits for it.
+ * The pages go to drm_clflush_pages() AMDXDNA_FLUSH_PAGES at a time: its
+ * writebacks overlap until the barrier that ends each call. A large range takes
+ * long: yield the CPU between calls, which notifier_lock held for reading
+ * allows. They go through the
+ * kernel's direct map, which every page of a range is in: memory that is not,
+ * memfd_secret()'s, is refused when a user pointer BO is created.
+ */
+#define AMDXDNA_FLUSH_PAGES	64
+
+static int amdxdna_hmm_flush_range(struct amdxdna_umap *mapp)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(mapp->abo)->dev);
+	struct hmm_range *range = &mapp->range;
+	unsigned long i, npages = (range->end - range->start) >> PAGE_SHIFT;
+	struct page *pages[AMDXDNA_FLUSH_PAGES];
+	unsigned int n = 0;
+
+	down_read(&xdna->notifier_lock);
+	if (mmu_interval_read_retry(range->notifier, range->notifier_seq)) {
+		up_read(&xdna->notifier_lock);
+		return -EAGAIN;
+	}
+
+	for (i = 0; i < npages; i++) {
+		/* hmm_range_fault() succeeded with HMM_PFN_REQ_FAULT: every entry is a page. */
+		pages[n++] = hmm_pfn_to_page(range->hmm_pfns[i]);
+		if (n == ARRAY_SIZE(pages)) {
+			drm_clflush_pages(pages, n);
+			n = 0;
+			cond_resched();
+		}
+	}
+	if (n)
+		drm_clflush_pages(pages, n);
+	up_read(&xdna->notifier_lock);
+
+	return 0;
+}
+
+/*
+ * Fault the invalid ranges of @abo in, and write back the CPU caches of their
+ * pages. Each range has HMM_RANGE_DEFAULT_TIMEOUT from its first fault: it is
+ * faulted in again while an invalidation undoes its fault, or changes it before
+ * it is flushed and marked valid, and fails with -ETIME once that time has
+ * passed. A range munmap()ed meanwhile is skipped, as the scan
  * skips it.
  */
 static int amdxdna_populate_range(struct amdxdna_gem_obj *abo)
@@ -1907,7 +1966,19 @@ fault:
 	 * at the time of invalidation. An MMU_NOTIFY_UNMAP invalidation does not
 	 * drain: the application unmapped the range itself, and such a range is
 	 * marked unmapped and never repopulated here.
+	 *
+	 * amdxdna_hmm_flush_range() flushes the pages with notifier_lock held
+	 * for reading, which is enough to keep an invalidation away from them,
+	 * once it has checked the range. Then check it again with
+	 * notifier_lock held for writing before marking it valid: an
+	 * invalidation that ran in between changed the pages after they were
+	 * flushed.
 	 */
+	/* A flush that finds the range changed is retried as -EBUSY. */
+	if (!ret && xdna->dev_info->need_flush &&
+	    amdxdna_hmm_flush_range(mapp) == -EAGAIN)
+		ret = -EBUSY;
+
 	down_write(&xdna->notifier_lock);
 	if (mapp->unmapped) {
 		/* munmap()ed meanwhile: skip it, as the scan does. */
