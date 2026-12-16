@@ -1191,16 +1191,80 @@ amdxdna_gem_create_shmem_object_cb(struct drm_device *dev, size_t size)
 	return to_gobj(abo);
 }
 
+/*
+ * Whether memory the device uses has to be written back from the CPU caches
+ * first. Only the aie2 parts (AMDXDNA_DEV_TYPE_KMQ) need it, as they do not
+ * snoop the CPU caches; they are x86 PCI devices, where drm_clflush_pages()
+ * works. aie4 parts and the platform parts do not.
+ */
+static bool amdxdna_needs_flush(struct amdxdna_dev *xdna)
+{
+	return IS_ENABLED(CONFIG_X86) &&
+	       xdna->dev_info->device_type == AMDXDNA_DEV_TYPE_KMQ;
+}
+
+/*
+ * Allocate the pages of a new shmem BO now, write them back from the CPU
+ * caches, and keep them, where the device does not snoop those caches. The
+ * kernel zeroes new pages with the CPU, and the zeroes can still sit in dirty
+ * cache lines: the device would read what the memory held before, and a later
+ * writeback would land over what the device wrote. The pages are allocated
+ * lazily otherwise, at the first mmap(), vmap() or pin, and user space cannot
+ * flush them for a BO it does not map. Pin the BO, as a submit does, so that
+ * the flushed pages are the ones every later user gets; it stays pinned until
+ * it is freed, as after its first submit.
+ */
+static int amdxdna_gem_shmem_flush_new(struct amdxdna_gem_obj *abo)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	unsigned long i, npages = to_gobj(abo)->size >> PAGE_SHIFT;
+	int ret;
+
+	if (!amdxdna_needs_flush(xdna))
+		return 0;
+
+	/*
+	 * drm_gem_get_pages() allocates the page array with kvmalloc(), which
+	 * warns for more than INT_MAX bytes: refuse a BO that large here, from
+	 * its creation, rather than let user space trigger the warning.
+	 */
+	if (npages > INT_MAX / sizeof(struct page *))
+		return -ENOMEM;
+
+	mutex_lock(&abo->lock);
+	ret = amdxdna_gem_pin_nolock(abo);
+	if (!ret)
+		abo->pinned = true;
+	mutex_unlock(&abo->lock);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < npages; i += 512) {
+		drm_clflush_pages(&abo->base.pages[i], min(npages - i, 512UL));
+		cond_resched();
+	}
+
+	return 0;
+}
+
 static struct amdxdna_gem_obj *
 amdxdna_gem_create_shmem_object(struct drm_device *dev, struct amdxdna_drm_create_bo *args)
 {
 	size_t size = args->size;
 	struct drm_gem_shmem_object *shmem = drm_gem_shmem_create(dev, size);
+	int ret;
 
 	if (IS_ERR(shmem))
 		return ERR_CAST(shmem);
 
 	shmem->map_wc = false;
+
+	ret = amdxdna_gem_shmem_flush_new(to_xdna_obj(&shmem->base));
+	if (ret) {
+		drm_gem_object_put(&shmem->base);
+		return ERR_PTR(ret);
+	}
+
 	return to_xdna_obj(&shmem->base);
 }
 
@@ -1340,6 +1404,17 @@ amdxdna_drm_create_dev_heap_bo(struct drm_device *dev,
 		XDNA_ERR(xdna, "The dev heap size 0x%llx is not multiple of 0x%lx",
 			 args->size, xdna->dev_info->dev_mem_size);
 		return ERR_PTR(-EINVAL);
+	}
+
+	/*
+	 * A heap larger than the maximum is refused below anyway; refuse it
+	 * before it is created, as creating a BO may allocate and flush all
+	 * of its pages.
+	 */
+	if (args->size > xdna->dev_info->dev_heap_max_size) {
+		XDNA_ERR(xdna, "Heap size 0x%llx exceeds max 0x%lx",
+			 args->size, xdna->dev_info->dev_heap_max_size);
+		return ERR_PTR(-ENOSPC);
 	}
 
 	/* HEAP BO is a special case of SHARE BO. */
