@@ -46,11 +46,13 @@ struct amdxdna_mem {
 	 * without taking notifier_lock.
 	 */
 	u64				uva;
+	/* Table of a carveout BO, or of a user pointer BO pinned without PASID */
 	struct sg_table			*sgt;
 	/*
-	 * Pages of a DEV_HEAP or CMD user pointer BO, pinned long-term for its
-	 * kernel mapping, and the mm they are charged to (RLIMIT_MEMLOCK), see
-	 * amdxdna_ubuf_pin(). Unpinned and uncharged when the BO is freed.
+	 * Pages of a user pointer BO pinned long-term, a DEV_HEAP or CMD one for
+	 * its kernel mapping and any one without PASID, and the mm they are
+	 * charged to (RLIMIT_MEMLOCK), see amdxdna_ubuf_pin(). Unpinned and
+	 * uncharged when the BO is freed.
 	 */
 	struct page			**pages;
 	unsigned long			nr_pages;

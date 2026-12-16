@@ -1669,6 +1669,8 @@ static int amdxdna_flush_bo(struct amdxdna_gem_obj *abo, u64 offset, u64 size)
 		drm_clflush_sg(abo->base.sgt);
 	else if (abo->base.pages)
 		drm_clflush_pages(&abo->base.pages[first], nr_pages);
+	else if (abo->mem.pages)
+		drm_clflush_pages(&abo->mem.pages[first], nr_pages);
 	else
 		return -EINVAL;
 
