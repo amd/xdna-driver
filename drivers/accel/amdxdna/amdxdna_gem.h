@@ -47,12 +47,17 @@ struct amdxdna_mem {
 	 */
 	u64				uva;
 	struct sg_table			*sgt;
+	/*
+	 * Pages of a DEV_HEAP or CMD user pointer BO, pinned long-term for its
+	 * kernel mapping, and the mm they are charged to (RLIMIT_MEMLOCK), see
+	 * amdxdna_ubuf_pin(). Unpinned and uncharged when the BO is freed.
+	 */
 	struct page			**pages;
 	unsigned long			nr_pages;
 	/*
-	 * Pages are borrowed from a Xen foreign (privcmd) mapping's page
-	 * array rather than pinned via pin_user_pages(); they are owned by
-	 * that VMA and must not be unpinned on free.
+	 * Pages borrowed from a Xen foreign (privcmd) mapping's page array, not
+	 * pinned; they must not be unpinned on free. Not set while Xen foreign
+	 * mappings are not supported as user pointer BOs.
 	 */
 	bool				foreign;
 	struct mm_struct		*mm;

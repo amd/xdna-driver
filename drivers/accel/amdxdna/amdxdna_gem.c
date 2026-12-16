@@ -1231,16 +1231,13 @@ amdxdna_gem_create_ubuf_object(struct drm_device *dev,
 	struct drm_gem_object *gobj;
 	struct dma_buf *dma_buf;
 
-	if (args->type == AMDXDNA_BO_DEV_HEAP || args->type == AMDXDNA_BO_CMD)
-		return ERR_PTR(-EOPNOTSUPP);
-
 	if (copy_from_user(&va_tbl, u64_to_user_ptr(args->vaddr), sizeof(va_tbl))) {
 		XDNA_DBG(xdna, "Access va table failed");
 		return ERR_PTR(-EINVAL);
 	}
 
 	if (va_tbl.num_entries) {
-		abo = amdxdna_alloc_ubuf_bo(client, va_tbl.num_entries,
+		abo = amdxdna_alloc_ubuf_bo(client, args, va_tbl.num_entries,
 					    u64_to_user_ptr(args->vaddr + sizeof(va_tbl)));
 		if (!IS_ERR(abo))
 			abo->private_buffer = true;
