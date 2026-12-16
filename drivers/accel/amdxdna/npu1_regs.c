@@ -143,6 +143,7 @@ const struct amdxdna_dev_info dev_npu1_info = {
 	.default_vbnv      = "RyzenAI-npu1",
 	.dev_heap_max_size = AIE2_DEVM_SIZE,
 	.device_type       = AMDXDNA_DEV_TYPE_KMQ,
+	.need_flush        = true,
 	.dev_priv          = &npu1_dev_priv,
 	.fw_feature_tbl    = npu1_fw_feature_table,
 	.ops               = &aie2_ops,

@@ -153,6 +153,11 @@ struct amdxdna_dev_info {
 	int				doorbell_bar;
 	int				device_type;
 	int				first_col;
+	/*
+	 * True, if the device requires the driver to flush the CPU caches of
+	 * a buffer before the device accesses it.
+	 */
+	bool				need_flush;
 	u32				dev_mem_buf_shift;
 	u64				dev_mem_base;
 	size_t				dev_mem_size;

@@ -209,6 +209,7 @@ const struct amdxdna_dev_info dev_npu4_info = {
 	.default_vbnv      = "RyzenAI-npu4",
 	.dev_heap_max_size = AIE2_DEVM_MAX_SIZE,
 	.device_type       = AMDXDNA_DEV_TYPE_KMQ,
+	.need_flush        = true,
 	.rev_vbnv_tbl      = npu4_rev_vbnv_tbl,
 	.dev_priv          = &npu4_dev_priv,
 	.fw_feature_tbl    = npu4_fw_feature_table,
