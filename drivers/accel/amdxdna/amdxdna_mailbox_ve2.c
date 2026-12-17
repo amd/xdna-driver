@@ -12,7 +12,7 @@
  *
  * Implemented here: firmware identity, CERT version, AIE geometry, the
  * partition and hardware-context opcodes, the CERT opcode timeout, and CERT
- * fault reports handed to aie4_handle_dev_event().
+ * fault reports handed to aie4_handle_dev_event(), and the CERT log buffer.
  *
  * CREATE_PARTITION takes or shares an AIE column-range partition, while
  * CREATE_HW_CONTEXT creates a logical context with its own HSA queue. CERT
@@ -101,7 +101,10 @@ struct ve2_cert_handshake {
 	u32 ctx_switch_req;
 	u32 reserved0;
 	u32 cert_idle_status;
-	u32 reserved1[4];
+	u32 reserved1;
+	u32 log_addr_high;	/* CERT log buffer of this column's uC */
+	u32 log_addr_low;
+	u32 log_buf_size;
 	u32 host_time_high;
 	u32 host_time_low;
 	u32 reserved2[7];
@@ -115,6 +118,7 @@ struct ve2_cert_handshake {
 static_assert(sizeof(struct ve2_cert_handshake) == 0x104);
 static_assert(offsetof(struct ve2_cert_handshake, ctx_switch_req) == 0x14);
 static_assert(offsetof(struct ve2_cert_handshake, cert_idle_status) == 0x1c);
+static_assert(offsetof(struct ve2_cert_handshake, log_addr_high) == 0x24);
 static_assert(offsetof(struct ve2_cert_handshake, host_time_high) == 0x30);
 static_assert(offsetof(struct ve2_cert_handshake, dbg_hsa_addr_high) == 0x54);
 static_assert(offsetof(struct ve2_cert_handshake, opcode_timeout_config) == 0xf8);
@@ -163,6 +167,12 @@ struct ve2_part {
  * remains owned by aie4; the pointers registered at doorbell setup are used
  * only to verify the active queue is drained during teardown.
  */
+/* CERT log buffer slice of one column's uC. */
+struct ve2_log_slice {
+	u64			addr;
+	u32			size;
+};
+
 struct ve2_ctx {
 	struct ve2_part		*part;
 	struct list_head	part_node;
@@ -170,6 +180,7 @@ struct ve2_ctx {
 	u64			hsa_addr;
 	u64			*read_index;
 	u64			*write_index;
+	struct ve2_log_slice	*log; /* [part->num_col], or NULL without a log buffer */
 	u32			id;
 	bool			queued;
 	bool			faulted; /* CERT fault already reported */
@@ -247,6 +258,12 @@ static void ve2_part_free(struct mailbox *mb, struct ve2_part *part)
 	kfree(part);
 }
 
+static void ve2_ctx_free(struct ve2_ctx *ctx)
+{
+	kfree(ctx->log);
+	kfree(ctx);
+}
+
 static void ve2_mbox_drop(struct mailbox *mb)
 {
 	struct ve2_ctx *ctx;
@@ -265,7 +282,7 @@ static void ve2_mbox_drop(struct mailbox *mb)
 		ve2_part_free(mb, part);
 	xa_for_each(&mb->ctxs, id, ctx) {
 		xa_erase(&mb->ctxs, id);
-		kfree(ctx);
+		ve2_ctx_free(ctx);
 	}
 	xa_destroy(&mb->ctxs);
 	xa_destroy(&mb->parts);
@@ -695,6 +712,11 @@ static int ve2_part_start_cert(struct ve2_part *part, struct ve2_ctx *ctx)
 		}
 		hs[col].dbg_hsa_addr_high = VE2_HS_ADDR_INVALID;
 		hs[col].dbg_hsa_addr_low = VE2_HS_ADDR_INVALID;
+		if (ctx->log) {
+			hs[col].log_addr_high = upper_32_bits(ctx->log[col].addr);
+			hs[col].log_addr_low = lower_32_bits(ctx->log[col].addr);
+			hs[col].log_buf_size = ctx->log[col].size;
+		}
 		hs[col].host_time_high = upper_32_bits(host_time);
 		hs[col].host_time_low = lower_32_bits(host_time);
 		hs[col].opcode_timeout_config = READ_ONCE(part->mb->cert_timeout_ms);
@@ -1018,6 +1040,79 @@ static int ve2_op_set_runtime_cfg(struct mailbox *mb, const struct xdna_mailbox_
 	return ve2_reply(msg, &resp, sizeof(resp));
 }
 
+/*
+ * Set or clear the CERT log buffer of @ctx. VE2 has one uC per column, so
+ * entry i of the request is column i of the partition. CERT reads the buffer
+ * address from its handshake when it starts, so the active context is
+ * restarted to pick it up, which is only safe while it has no command in
+ * flight.
+ */
+static int ve2_ctx_set_log(struct ve2_ctx *ctx,
+			   const struct aie4_msg_configure_hw_context_req *req, size_t size)
+{
+	struct ve2_part *part = ctx->part;
+	struct ve2_log_slice *log = NULL;
+	u32 num = FIELD_GET(AIE4_MSG_CERT_LOG_NUM, req->cert_logging.num);
+	u32 i;
+	int ret = 0;
+
+	if (num > part->num_col || size < aie4_cert_log_frame_size(num))
+		return -EINVAL;
+
+	if (num) {
+		log = kcalloc(part->num_col, sizeof(*log), GFP_KERNEL);
+		if (!log)
+			return -ENOMEM;
+		for (i = 0; i < num; i++) {
+			log[i].addr = req->cert_logging.info[i].paddr;
+			log[i].size = req->cert_logging.info[i].size;
+		}
+	}
+
+	mutex_lock(&part->sched_lock);
+	if (part->torn_down) {
+		ret = -ENODEV;
+	} else if (part->active == ctx && ctx->read_index && !ve2_ctx_queue_drained(ctx)) {
+		ret = -EBUSY;
+	} else {
+		swap(ctx->log, log);
+		if (part->active == ctx)
+			ret = ve2_part_start_cert(part, ctx);
+	}
+	mutex_unlock(&part->sched_lock);
+
+	kfree(log);
+	return ret;
+}
+
+static int ve2_op_configure_hw_context(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
+{
+	const struct aie4_msg_configure_hw_context_req *req = (const void *)msg->send_data;
+	struct aie4_msg_configure_hw_context_resp resp = { };
+	struct ve2_ctx *ctx;
+	int ret;
+
+	if (msg->send_size < sizeof(*req))
+		return -EINVAL;
+
+	ctx = xa_load(&mb->ctxs, req->hw_context_id);
+	if (!ctx)
+		return -ENOENT;
+
+	switch (req->property) {
+	case AIE4_CONFIGURE_HW_CONTEXT_PROPERTY_CERT_LOG_BUFFER:
+		ret = ve2_ctx_set_log(ctx, req, msg->send_size);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (ret)
+		return ret;
+
+	resp.status = AIE4_MSG_STATUS_SUCCESS;
+	return ve2_reply(msg, &resp, sizeof(resp));
+}
+
 static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
 {
 	const struct aie4_msg_create_hw_context_req *req = (const void *)msg->send_data;
@@ -1048,7 +1143,7 @@ static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbo
 	ctx->hsa_addr = hsa_addr;
 	ret = xa_alloc(&mb->ctxs, &id, ctx, XA_LIMIT(1, U32_MAX), GFP_KERNEL);
 	if (ret) {
-		kfree(ctx);
+		ve2_ctx_free(ctx);
 		return ret;
 	}
 	ctx->id = id;
@@ -1062,7 +1157,7 @@ static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbo
 	mutex_unlock(&part->sched_lock);
 	if (ret) {
 		xa_erase(&mb->ctxs, ctx->id);
-		kfree(ctx);
+		ve2_ctx_free(ctx);
 		return ret;
 	}
 
@@ -1077,7 +1172,7 @@ static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbo
 		list_del(&ctx->part_node);
 		mutex_unlock(&part->sched_lock);
 		xa_erase(&mb->ctxs, ctx->id);
-		kfree(ctx);
+		ve2_ctx_free(ctx);
 	}
 	return ret;
 }
@@ -1116,7 +1211,7 @@ static int ve2_op_destroy_hw_context(struct mailbox *mb, const struct xdna_mailb
 		return ret;
 
 	xa_erase(&mb->ctxs, ctx->id);
-	kfree(ctx);
+	ve2_ctx_free(ctx);
 	resp.status = AIE4_MSG_STATUS_SUCCESS;
 	return ve2_reply(msg, &resp, sizeof(resp));
 }
@@ -1347,6 +1442,9 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mailbox_chann,
 		break;
 	case AIE4_MSG_OP_DESTROY_HW_CONTEXT:
 		ret = ve2_op_destroy_hw_context(mb, msg);
+		break;
+	case AIE4_MSG_OP_CONFIGURE_HW_CONTEXT:
+		ret = ve2_op_configure_hw_context(mb, msg);
 		break;
 	default:
 		XDNA_DBG(mb->xdna, "VE2 opcode 0x%x is not implemented", msg->opcode);
