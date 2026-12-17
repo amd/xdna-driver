@@ -723,10 +723,19 @@ static int aie2_init(struct amdxdna_dev *xdna)
 		goto release_fw;
 	}
 
+	/* Allocated now, as TDR must not allocate memory to query app health. */
+	ndev->health_buf = amdxdna_alloc_msg_buff(xdna, sizeof(struct app_health_report));
+	if (IS_ERR(ndev->health_buf)) {
+		ret = PTR_ERR(ndev->health_buf);
+		ndev->health_buf = NULL;
+		XDNA_ERR(xdna, "Allocate app health buffer failed, ret %d", ret);
+		goto free_async_events;
+	}
+
 	ret = aie2_hw_start(xdna);
 	if (ret) {
 		XDNA_ERR(xdna, "start npu failed, ret %d", ret);
-		goto free_async_events;
+		goto free_health_buf;
 	}
 
 	xrs_cfg.clk_list.num_levels = ndev->max_dpm_level + 1;
@@ -754,6 +763,8 @@ static int aie2_init(struct amdxdna_dev *xdna)
 
 stop_hw:
 	aie2_hw_stop(xdna);
+free_health_buf:
+	amdxdna_free_msg_buff(ndev->health_buf);
 	/*
 	 * Every path here has stopped the firmware or never armed a slot, so no
 	 * slot buffer can still be written.
@@ -772,6 +783,7 @@ static void aie2_fini(struct amdxdna_dev *xdna)
 	amdxdna_pm_fini(xdna);
 	amdxdna_dpt_fini(&xdna->dev_handle->aie);
 	aie2_hw_stop(xdna);
+	amdxdna_free_msg_buff(xdna->dev_handle->health_buf);
 	amdxdna_async_events_free(&xdna->dev_handle->aie);
 }
 

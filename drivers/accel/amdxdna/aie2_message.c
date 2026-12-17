@@ -1325,42 +1325,42 @@ void aie2_hwctx_resume_debug_bo(struct amdxdna_hwctx *hwctx)
 	xdna_mailbox_send_msg(chann, &msg);
 }
 
+/*
+ * Query the app health of firmware context @context_id into @report, through
+ * the device's health buffer. Allocates no memory, so that TDR can call it
+ * before it stops the context. Caller holds dev_lock, which serializes the
+ * users of the buffer.
+ */
 int aie2_query_app_health(struct amdxdna_dev_hdl *ndev, u32 context_id,
 			  struct app_health_report *report)
 {
 	DECLARE_AIE_MSG(get_app_health, MSG_OP_GET_APP_HEALTH);
+	struct amdxdna_msg_buf_hdl *buf_hdl = ndev->health_buf;
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
-	struct amdxdna_msg_buf_hdl *buf_hdl;
 	int ret;
+
+	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
 	if (!AIE_FEATURE_ON(&ndev->aie, AIE2_APP_HEALTH)) {
 		XDNA_DBG(xdna, "App health feature not supported");
 		return -EOPNOTSUPP;
 	}
 
-	buf_hdl = amdxdna_alloc_msg_buff(xdna, sizeof(*report));
-	if (IS_ERR(buf_hdl)) {
-		XDNA_ERR(xdna, "Failed to allocate buffer for app health");
-		return PTR_ERR(buf_hdl);
-	}
-
 	req.buf_addr = to_dma_addr(buf_hdl, 0);
 	req.context_id = context_id;
 	req.buf_size = to_buf_size(buf_hdl);
 
+	memset(to_cpu_addr(buf_hdl, 0), 0, sizeof(*report));
 	amdxdna_cache_flush(to_cpu_addr(buf_hdl, 0), sizeof(*report));
 	ret = aie_send_mgmt_msg_wait(&ndev->aie, &msg);
 	if (ret) {
 		XDNA_ERR(xdna, "Get app health failed, ret %d status 0x%x", ret, resp.status);
-		goto free_buf;
+		return ret;
 	}
 
 	/* Copy the report to caller's buffer */
 	memcpy(report, to_cpu_addr(buf_hdl, 0), sizeof(*report));
-
-free_buf:
-	amdxdna_free_msg_buff(buf_hdl);
-	return ret;
+	return 0;
 }
 
 static int

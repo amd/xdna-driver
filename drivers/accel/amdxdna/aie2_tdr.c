@@ -77,18 +77,24 @@ static int aie2_tdr_stop_hwctx(struct amdxdna_hwctx *hwctx, void *arg)
 {
 	struct amdxdna_dev *xdna = hwctx->client->xdna;
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
-	struct app_health_report *report = NULL;
+	struct amdxdna_hwctx_priv *priv = hwctx->priv;
 	bool *fw_dead = arg;
 	int ret;
 
-	report = kzalloc_obj(*report);
-	if (report) {
-		ret = aie2_query_app_health(ndev, hwctx->fw_ctx_id, report);
-		if (ret) {
-			kfree(report);
-			report = NULL;
-		}
-	}
+	/*
+	 * The app health report needs the fw context, so it is taken before the
+	 * stop below, without allocating memory: reclaim could run the MMU
+	 * notifier, which may wait for the jobs of a context TDR is recovering,
+	 * and only stopping it ends them.
+	 *
+	 * dev_lock is held here but is not what protects the health report
+	 * against response handlers — those do not acquire dev_lock. The
+	 * ordering is what makes this safe: it is set before
+	 * aie2_destroy_context() stops the mailbox channel and drains pending
+	 * callbacks. Response handlers only check it when data == NULL, which
+	 * only happens during that drain, so it is always fully set by then.
+	 */
+	priv->health_pending = !aie2_query_app_health(ndev, hwctx->fw_ctx_id, &priv->health);
 
 	if (xdna->auto_coredump) {
 		kvfree(hwctx->coredump);
@@ -99,17 +105,6 @@ static int aie2_tdr_stop_hwctx(struct amdxdna_hwctx *hwctx, void *arg)
 			hwctx->coredump = NULL;
 		}
 	}
-
-	kfree(hwctx->priv->cached_health);
-	/*
-	 * dev_lock is held here but is not what protects this assignment against
-	 * response handlers — those do not acquire dev_lock. The ordering is what
-	 * makes this safe: cached_health is set before aie2_destroy_context()
-	 * stops the mailbox channel and drains pending callbacks. Response handlers
-	 * only check cached_health when data == NULL, which only happens during
-	 * that drain, so cached_health is always fully set by then.
-	 */
-	hwctx->priv->cached_health = report;
 
 	ret = aie2_hwctx_stop(hwctx);
 	if (ret == -ETIME || ret == -ENODEV)
