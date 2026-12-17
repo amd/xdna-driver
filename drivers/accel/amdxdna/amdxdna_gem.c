@@ -1811,9 +1811,47 @@ int amdxdna_drm_get_bo_usage(struct drm_device *dev, struct amdxdna_drm_get_arra
 	return 0;
 }
 
+/*
+ * Fault @range in once with hmm_range_fault(), under mmap_lock taken killably
+ * and with a fresh notifier sequence: -EBUSY if an invalidation undid the
+ * fault. hmm_range_fault_unlocked_timeout(), from Linux 7.3, does the same and
+ * retries -EBUSY itself; hmm_range_fault() behaves the same before 7.3 and from
+ * it, so this is used on every kernel.
+ *
+ * The caller's deadline does not end a wait inside it:
+ *  - mmu_interval_read_begin() waits, uninterruptibly, for an invalidation in
+ *    progress, and amdxdna_hmm_invalidate() waits there for every running job
+ *    of the client: until they complete, or time out and are reset. The
+ *    notifier must not let pages go while the device may use them.
+ *  - A fault that waits for I/O that never completes (a hung NFS or FUSE file,
+ *    swap) is not ended: hmm_range_fault() faults without FAULT_FLAG_KILLABLE.
+ */
+static int amdxdna_hmm_range_fault(struct hmm_range *range)
+{
+	struct mm_struct *mm = range->notifier->mm;
+	int ret;
+
+	range->notifier_seq = mmu_interval_read_begin(range->notifier);
+	ret = mmap_read_lock_killable(mm);
+	if (ret)
+		return ret;
+	ret = hmm_range_fault(range);
+	mmap_read_unlock(mm);
+
+	return ret;
+}
+
+/*
+ * Fault the invalid ranges of @abo in. Each range has HMM_RANGE_DEFAULT_TIMEOUT
+ * from its first fault: it is faulted in again while an invalidation undoes its
+ * fault, or changes it before it is marked valid, and fails with -ETIME once
+ * that time has passed. A range munmap()ed meanwhile is skipped, as the scan
+ * skips it.
+ */
 static int amdxdna_populate_range(struct amdxdna_gem_obj *abo)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	unsigned long deadline;
 	struct amdxdna_umap *mapp;
 	struct mm_struct *mm;
 	bool found;
@@ -1844,25 +1882,19 @@ again:
 	}
 
 	mutex_lock(&mapp->lock);
-	mapp->range.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
-	mmap_read_lock(mm);
-	ret = hmm_range_fault(&mapp->range);
-	mmap_read_unlock(mm);
-	if (ret) {
+	deadline = jiffies + msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT);
+fault:
+	ret = amdxdna_hmm_range_fault(&mapp->range);
+	if (ret && ret != -EBUSY && ret != -EFAULT) {
 		mutex_unlock(&mapp->lock);
-		if (ret == -EBUSY) {
-			amdxdna_umap_put(mapp);
-			mmput(mm);
-			goto again;
-		}
-
 		goto put_mm;
 	}
 
 	/*
 	 * mmu_interval_read_retry() returns true if the notifier sequence
 	 * advanced since mmu_interval_read_begin() — i.e. another invalidation
-	 * fired while we were faulting pages in. In that case we retry.
+	 * fired while we were faulting pages in. The range is then faulted in
+	 * again, as for -EBUSY, until its deadline.
 	 *
 	 * Critically, while amdxdna_hmm_invalidate() is still active (between
 	 * mmu_interval_set_seq() and its return), the notifier sequence is
@@ -1877,15 +1909,28 @@ again:
 	 * marked unmapped and never repopulated here.
 	 */
 	down_write(&xdna->notifier_lock);
-	if (mmu_interval_read_retry(&mapp->notifier, mapp->range.notifier_seq)) {
+	if (mapp->unmapped) {
+		/* munmap()ed meanwhile: skip it, as the scan does. */
+		up_write(&xdna->notifier_lock);
+		goto next;
+	}
+	if (ret == -EFAULT) {
 		up_write(&xdna->notifier_lock);
 		mutex_unlock(&mapp->lock);
-		amdxdna_umap_put(mapp);
-		mmput(mm);
-		goto again;
+		goto put_mm;
+	}
+	if (ret == -EBUSY ||
+	    mmu_interval_read_retry(&mapp->notifier, mapp->range.notifier_seq)) {
+		up_write(&xdna->notifier_lock);
+		if (time_before(jiffies, deadline))
+			goto fault;
+		mutex_unlock(&mapp->lock);
+		ret = -ETIME;
+		goto put_mm;
 	}
 	mapp->invalid = false;
 	up_write(&xdna->notifier_lock);
+next:
 	mutex_unlock(&mapp->lock);
 	amdxdna_umap_put(mapp);
 	mmput(mm);
