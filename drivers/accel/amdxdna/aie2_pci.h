@@ -99,7 +99,14 @@ struct amdxdna_hwctx_priv {
 	/* Saved debug BO for reattaching during resume. */
 	struct amdxdna_gem_obj		*debug_bo;
 
-	struct app_health_report	*cached_health;
+	/*
+	 * App health report TDR takes before it stops the ctx, for the job
+	 * that timed out to report; health_pending says it was not reported
+	 * yet. TDR sets both before aie2_destroy_context() drains the mailbox
+	 * channel, whose callbacks read them.
+	 */
+	struct app_health_report	health;
+	bool				health_pending;
 
 	/* Per-hwctx starvation detection. Accessed under dev_lock. */
 	u64				starvation_last_submit_cnt;
@@ -147,6 +154,11 @@ struct amdxdna_dev_hdl {
 	void			__iomem *mbox_base;
 
 	u32				total_col;
+	/*
+	 * Firmware writes an app health report into this buffer, for TDR and
+	 * the context status query. dev_lock serializes both.
+	 */
+	struct amdxdna_msg_buf_hdl	*health_buf;
 	struct aie2_exec_msg_ops	*exec_msg_ops;
 
 	/* power management and clock*/

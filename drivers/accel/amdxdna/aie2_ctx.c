@@ -106,8 +106,7 @@ int aie2_hwctx_restart(struct amdxdna_dev *xdna, struct amdxdna_hwctx *hwctx)
 	 * job on the restarted context would incorrectly report stale timeout
 	 * data.
 	 */
-	kfree(hwctx->priv->cached_health);
-	hwctx->priv->cached_health = NULL;
+	hwctx->priv->health_pending = false;
 
 	ret = aie2_create_context(xdna->dev_handle, hwctx);
 	if (ret) {
@@ -297,14 +296,13 @@ aie2_sched_notify(struct amdxdna_sched_job *job)
  */
 static void aie2_set_cmd_timeout(struct amdxdna_sched_job *job)
 {
-	struct app_health_report *report __free(kfree) = job->hwctx->priv->cached_health;
 	struct amdxdna_dev *xdna = job->hwctx->client->xdna;
+	struct amdxdna_hwctx_priv *priv = job->hwctx->priv;
+	struct app_health_report *report = &priv->health;
 	struct amdxdna_gem_obj *cmd_abo = job->cmd_bo;
 	struct aie2_ctx_health aie2_health = {};
 
-	job->hwctx->priv->cached_health = NULL;
-
-	if (!report) {
+	if (!priv->health_pending) {
 		amdxdna_cmd_set_error(cmd_abo, job, 0, ERT_CMD_STATE_TIMEOUT, NULL, 0);
 		return;
 	}
@@ -334,26 +332,26 @@ static void aie2_set_cmd_timeout(struct amdxdna_sched_job *job)
 
 	amdxdna_cmd_set_error(cmd_abo, job, report->run_list_id, ERT_CMD_STATE_TIMEOUT,
 			      &aie2_health, sizeof(aie2_health));
+	priv->health_pending = false;
 }
 
 /*
  * Called when the mailbox channel is stopped during context destroy (data == NULL).
- * cached_health is safe to read without a lock: it is set before
+ * The health report is safe to read without a lock: TDR sets it before
  * aie2_destroy_context() drains the channel, so it is always fully written
- * by the time this is called. The first job finds cached_health set and is
- * marked as timeout; subsequent jobs find it NULL and are marked as abort.
+ * by the time this is called. The first job finds it pending and is marked
+ * as timeout, which reports it; subsequent jobs are marked as abort.
  */
 static void aie2_job_timeout_or_abort(struct amdxdna_sched_job *job)
 {
 	if (!job->cmd_bo) {
-		/* Driver command job — consume cached health and set error result. */
-		kfree(job->hwctx->priv->cached_health);
-		job->hwctx->priv->cached_health = NULL;
+		/* Driver command job — consume the health report and set error result. */
+		job->hwctx->priv->health_pending = false;
 		job->drv_cmd->result = U32_MAX;
 		return;
 	}
 
-	if (job->hwctx->priv->cached_health)
+	if (job->hwctx->priv->health_pending)
 		aie2_set_cmd_timeout(job);
 	else
 		amdxdna_cmd_set_error(job->cmd_bo, job, 0, ERT_CMD_STATE_ABORT, NULL, 0);
@@ -370,8 +368,15 @@ aie2_sched_resp_handler(void *handle, void __iomem *data, size_t size)
 	amdxdna_io_stats_job_done(job->hwctx->client);
 	cmd_abo = job->cmd_bo;
 
-	if (unlikely(!data) || unlikely(size != sizeof(u32))) {
+	/* data is NULL only when the channel is drained; see aie2_job_timeout_or_abort(). */
+	if (unlikely(!data)) {
 		aie2_job_timeout_or_abort(job);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (unlikely(size != sizeof(u32))) {
+		amdxdna_cmd_set_error(cmd_abo, job, 0, ERT_CMD_STATE_ABORT, NULL, 0);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -421,8 +426,15 @@ aie2_sched_cmdlist_resp_handler(void *handle, void __iomem *data, size_t size)
 	amdxdna_io_stats_job_done(job->hwctx->client);
 	cmd_abo = job->cmd_bo;
 
-	if (unlikely(!data) || unlikely(size != sizeof(u32) * 3)) {
+	/* data is NULL only when the channel is drained; see aie2_job_timeout_or_abort(). */
+	if (unlikely(!data)) {
 		aie2_job_timeout_or_abort(job);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (unlikely(size != sizeof(u32) * 3)) {
+		amdxdna_cmd_set_error(cmd_abo, job, 0, ERT_CMD_STATE_ABORT, NULL, 0);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -875,7 +887,6 @@ void aie2_hwctx_fini(struct amdxdna_hwctx *hwctx)
 	amdxdna_gem_unpin(hwctx->priv->heap);
 	amdxdna_gem_put_obj_async(hwctx->priv->heap);
 
-	kfree(hwctx->priv->cached_health);
 	if (hwctx->priv->debug_bo) {
 		hwctx->priv->debug_bo->assigned_hwctx = AMDXDNA_INVALID_CTX_HANDLE;
 		amdxdna_gem_put_obj_async(hwctx->priv->debug_bo);
