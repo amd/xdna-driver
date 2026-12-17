@@ -215,8 +215,12 @@ struct amdxdna_hwctx {
 	atomic64_t			job_end_cnt ____cacheline_aligned_in_smp;
 	wait_queue_head_t		job_end_wq;
 
-	/* Saved core dump, captured automatically on timeout if device auto_coredump is set. */
+	/*
+	 * Saved core dump, allocated while device auto_coredump is set and
+	 * filled on timeout; coredump_pending says it was not read yet.
+	 */
 	char				*coredump;
+	bool				coredump_pending;
 };
 
 static inline u32

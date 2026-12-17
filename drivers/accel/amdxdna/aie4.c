@@ -219,6 +219,7 @@ void aie4_xdna_init(struct amdxdna_dev *xdna)
 /* Undo aie4_xdna_init(); firmware log/trace teardown needs the mailbox. */
 void aie4_xdna_fini(struct amdxdna_dev *xdna)
 {
+	amdxdna_coredump_disable(xdna);
 	amdxdna_dpt_fini(&xdna->dev_handle->aie);
 }
 
