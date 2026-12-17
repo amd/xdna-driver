@@ -82,10 +82,10 @@ static int aie2_tdr_stop_hwctx(struct amdxdna_hwctx *hwctx, void *arg)
 	int ret;
 
 	/*
-	 * The app health report needs the fw context, so it is taken before the
-	 * stop below, without allocating memory: reclaim could run the MMU
-	 * notifier, which may wait for the jobs of a context TDR is recovering,
-	 * and only stopping it ends them.
+	 * The app health report and the core dump need the fw context, so they
+	 * are taken before the stop below, without allocating memory: reclaim
+	 * could run the MMU notifier, which may wait for the jobs of a context
+	 * TDR is recovering, and only stopping it ends them.
 	 *
 	 * dev_lock is held here but is not what protects the health report
 	 * against response handlers — those do not acquire dev_lock. The
@@ -97,13 +97,9 @@ static int aie2_tdr_stop_hwctx(struct amdxdna_hwctx *hwctx, void *arg)
 	priv->health_pending = !aie2_query_app_health(ndev, hwctx->fw_ctx_id, &priv->health);
 
 	if (xdna->auto_coredump) {
-		kvfree(hwctx->coredump);
-		hwctx->coredump = amdxdna_get_hwctx_coredump(hwctx);
-		if (IS_ERR(hwctx->coredump)) {
-			XDNA_ERR(xdna, "Failed to get core dump on hwctx timing out: %ld",
-				 PTR_ERR(hwctx->coredump));
-			hwctx->coredump = NULL;
-		}
+		ret = amdxdna_coredump_capture(hwctx);
+		if (ret)
+			XDNA_WARN(xdna, "Skipped core dump on hwctx timing out: %d", ret);
 	}
 
 	ret = aie2_hwctx_stop(hwctx);

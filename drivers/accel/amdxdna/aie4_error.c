@@ -96,16 +96,15 @@ static void aie4_ctx_reset(struct aie_device *aie, u32 hw_ctx_id)
 		 * raises this path more than once (device event plus one
 		 * notification per reporting uC), and only the first dump runs
 		 * before the context is torn down, so keep it rather than
-		 * replacing it with a later failure. GET_ARRAY consumes it.
+		 * replacing it with a later failure. GET_ARRAY consumes it. The
+		 * capture allocates no memory: reclaim could run the MMU
+		 * notifier, which may wait for the jobs of this context, and
+		 * only the reset below ends them.
 		 */
-		if (xdna->auto_coredump && !hwctx->coredump) {
-			char *dump = amdxdna_get_hwctx_coredump(hwctx);
-
-			if (IS_ERR(dump))
-				XDNA_ERR(xdna, "Failed to get core dump on ctx error: %ld",
-					 PTR_ERR(dump));
-			else
-				hwctx->coredump = dump;
+		if (xdna->auto_coredump && !amdxdna_coredump_pending(hwctx)) {
+			ret = amdxdna_coredump_capture(hwctx);
+			if (ret)
+				XDNA_WARN(xdna, "Skipped core dump on ctx error: %d", ret);
 		}
 
 		/*

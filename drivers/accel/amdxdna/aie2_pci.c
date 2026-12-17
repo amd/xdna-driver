@@ -783,6 +783,7 @@ static void aie2_fini(struct amdxdna_dev *xdna)
 	amdxdna_pm_fini(xdna);
 	amdxdna_dpt_fini(&xdna->dev_handle->aie);
 	aie2_hw_stop(xdna);
+	amdxdna_coredump_disable(xdna);
 	amdxdna_free_msg_buff(xdna->dev_handle->health_buf);
 	amdxdna_async_events_free(&xdna->dev_handle->aie);
 }

@@ -62,6 +62,7 @@
 extern const struct drm_driver amdxdna_drm_drv;
 
 struct amdxdna_client;
+struct amdxdna_coredump_buf;
 struct amdxdna_dev;
 struct amdxdna_dev_hdl;
 struct amdxdna_dev_priv;
@@ -259,6 +260,11 @@ struct amdxdna_dev {
 
 	/* Allow auto core dump for hardware contexts, if true. */
 	bool				auto_coredump;
+	/*
+	 * DMA buffers firmware writes core dumps into, while auto_coredump
+	 * is set. dev_lock serializes their users.
+	 */
+	struct amdxdna_coredump_buf	*coredump_buf;
 
 	/* Back-pointer to the per-generation aie_device, set at DPT init so
 	 * common code (e.g. debugfs) can reach msg_ops without knowing the

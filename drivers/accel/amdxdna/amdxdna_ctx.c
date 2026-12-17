@@ -17,6 +17,7 @@
 #define CREATE_TRACE_POINTS
 #include "trace/events/amdxdna.h"
 
+#include "amdxdna_coredump.h"
 #include "amdxdna_ctx.h"
 #include "amdxdna_gem.h"
 #include "amdxdna_drv.h"
@@ -66,7 +67,7 @@ static void amdxdna_hwctx_destroy_rcu(struct amdxdna_hwctx *hwctx,
 		xdna->dev_info->ops->hwctx_fini(hwctx);
 
 	amdxdna_hwctx_release_expanded_heap(hwctx);
-	kvfree(hwctx->coredump);
+	amdxdna_coredump_release(hwctx);
 	kfree(hwctx->name);
 	mutex_destroy(&hwctx->io_lock);
 	kfree(hwctx);
@@ -440,6 +441,15 @@ int amdxdna_drm_create_hwctx_ioctl(struct drm_device *dev, void *data, struct dr
 		goto release_expanded_heap;
 	}
 
+	/* While auto coredump is on, recovery needs a buffer to save a dump in. */
+	if (xdna->auto_coredump) {
+		ret = amdxdna_coredump_prepare(hwctx);
+		if (ret) {
+			XDNA_ERR(xdna, "Allocate core dump buffer failed, ret %d", ret);
+			goto fini_hwctx;
+		}
+	}
+
 	hwctx->name = kasprintf(GFP_KERNEL, "hwctx.%d.%d", client->pid, hwctx->fw_ctx_id);
 	if (!hwctx->name) {
 		ret = -ENOMEM;
@@ -476,6 +486,7 @@ free_id:
 free_name:
 	kfree(hwctx->name);
 fini_hwctx:
+	amdxdna_coredump_release(hwctx);
 	xdna->dev_info->ops->hwctx_fini(hwctx);
 release_expanded_heap:
 	amdxdna_hwctx_release_expanded_heap(hwctx);

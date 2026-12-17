@@ -8,6 +8,7 @@
 #include <linux/types.h>
 
 struct amdxdna_client;
+struct amdxdna_dev;
 struct amdxdna_hwctx;
 struct amdxdna_drm_get_array;
 struct amdxdna_drm_get_info;
@@ -23,7 +24,11 @@ struct amdxdna_coredump_buf_entry {
 } __packed;
 
 int amdxdna_get_coredump(struct amdxdna_client *client, struct amdxdna_drm_get_array *args);
-char *amdxdna_get_hwctx_coredump(struct amdxdna_hwctx *hwctx);
+int amdxdna_coredump_prepare(struct amdxdna_hwctx *hwctx);
+void amdxdna_coredump_release(struct amdxdna_hwctx *hwctx);
+int amdxdna_coredump_capture(struct amdxdna_hwctx *hwctx);
+bool amdxdna_coredump_pending(struct amdxdna_hwctx *hwctx);
+void amdxdna_coredump_disable(struct amdxdna_dev *xdna);
 int amdxdna_get_auto_coredump_mode(struct amdxdna_client *client,
 				   struct amdxdna_drm_get_info *args);
 int amdxdna_set_auto_coredump_mode(struct amdxdna_client *client,
