@@ -322,6 +322,7 @@ int amdxdna_job_start(struct amdxdna_sched_job *job)
 	}
 	dma_resv_add_fence(&ctx->resv, job->fence, DMA_RESV_USAGE_BOOKKEEP);
 	atomic64_inc(&hwctx->job_submit_cnt);
+	atomic_inc(&xdna->job_inflight);
 	job->submitted = true;
 	up_read(&xdna->notifier_lock);
 	dma_resv_unlock(&ctx->resv);
@@ -347,6 +348,7 @@ void amdxdna_job_end(struct amdxdna_sched_job *job, int error)
 	/* Pairs with the acquire in amdxdna_hwctx_jobs_drained(). */
 	smp_mb__before_atomic();
 	atomic64_inc(&hwctx->job_end_cnt);
+	atomic_dec(&hwctx->client->xdna->job_inflight);
 	wake_up(&hwctx->job_end_wq);
 }
 

@@ -238,6 +238,12 @@ struct amdxdna_dev {
 	struct amdxdna_drm_query_firmware_version fw_ver;
 	struct rw_semaphore		notifier_lock; /* for mmu notifier*/
 	struct workqueue_struct		*notifier_wq;
+	/*
+	 * Job attempts started by amdxdna_job_start() and not yet ended by
+	 * amdxdna_job_end(), on every context, so that TDR can tell whether any
+	 * job is pending without walking the contexts under dev_lock.
+	 */
+	atomic_t			job_inflight;
 
 	struct iommu_group		*group;
 	struct iommu_domain		*domain;
