@@ -623,6 +623,10 @@ static int aie2_init(struct amdxdna_dev *xdna)
 	if (ret)
 		return ret;
 
+	ret = drmm_mutex_init(&xdna->ddev, &ndev->health_lock);
+	if (ret)
+		return ret;
+
 	for (i = 0; i < ARRAY_SIZE(npu_fw); i++) {
 		fw_full_path = kasprintf(GFP_KERNEL, "%s%s", ndev->priv->fw_path, npu_fw[i]);
 		if (!fw_full_path)

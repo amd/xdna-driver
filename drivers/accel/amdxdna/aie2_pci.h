@@ -156,8 +156,11 @@ struct amdxdna_dev_hdl {
 	u32				total_col;
 	/*
 	 * Firmware writes an app health report into this buffer, for TDR and
-	 * the context status query. dev_lock serializes both.
+	 * the context status query. health_lock serializes both, and is never
+	 * held while allocating memory, so that context recovery can query
+	 * app health without dev_lock.
 	 */
+	struct mutex			health_lock;
 	struct amdxdna_msg_buf_hdl	*health_buf;
 	struct aie2_exec_msg_ops	*exec_msg_ops;
 
