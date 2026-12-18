@@ -343,6 +343,15 @@ int aie2_create_context(struct amdxdna_dev_hdl *ndev, struct amdxdna_hwctx *hwct
 	u32 intr_reg;
 	int ret;
 
+	/*
+	 * The firmware refuses a context over the limit with MGMT_ERT_NOAVAIL,
+	 * which reaches user space as -EINVAL. Report a distinct error instead.
+	 */
+	if (ndev->hwctx_num >= ndev->priv->hwctx_limit) {
+		XDNA_DBG(xdna, "All %u hardware contexts are in use", ndev->priv->hwctx_limit);
+		return -ENOSPC;
+	}
+
 	req.aie_type = 1;
 	req.start_col = hwctx->start_col;
 	req.num_col = hwctx->num_col;
