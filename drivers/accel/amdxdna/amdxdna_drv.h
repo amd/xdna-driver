@@ -267,8 +267,12 @@ struct amdxdna_dev {
 	bool				auto_coredump;
 	/*
 	 * DMA buffers firmware writes core dumps into, while auto_coredump
-	 * is set. dev_lock serializes their users.
+	 * is set. coredump_lock serializes their users and guards each
+	 * context's saved dump. On a transport that supports PASID, nothing
+	 * allocates memory under it (see the rules in amdxdna_mailbox.h), so
+	 * that context recovery can capture a dump without dev_lock.
 	 */
+	struct mutex			coredump_lock;
 	struct amdxdna_coredump_buf	*coredump_buf;
 
 	/* Back-pointer to the per-generation aie_device, set at DPT init so

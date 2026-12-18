@@ -217,7 +217,8 @@ struct amdxdna_hwctx {
 
 	/*
 	 * Saved core dump, allocated while device auto_coredump is set and
-	 * filled on timeout; coredump_pending says it was not read yet.
+	 * filled on timeout; coredump_pending says it was not read yet. Both
+	 * are guarded by xdna->coredump_lock.
 	 */
 	char				*coredump;
 	bool				coredump_pending;

@@ -153,8 +153,9 @@ static int amdxdna_coredump_buf_fill(struct amdxdna_hwctx *hwctx,
 
 /*
  * Make the device's buffers firmware dumps into hold @num_bufs chunks,
- * replacing them with a bigger set if they are smaller. They are only used
- * under dev_lock, so the old set can go right away.
+ * replacing them with a bigger set if they are smaller. dev_lock serializes
+ * the callers. The new set is allocated and the old one freed outside
+ * coredump_lock, which a capture holds while it uses the set.
  */
 static int amdxdna_coredump_buf_fit(struct amdxdna_dev *xdna, u32 num_bufs)
 {
@@ -168,8 +169,10 @@ static int amdxdna_coredump_buf_fit(struct amdxdna_dev *xdna, u32 num_bufs)
 	cbuf = amdxdna_coredump_buf_alloc(xdna, num_bufs);
 	if (IS_ERR(cbuf))
 		return PTR_ERR(cbuf);
-	amdxdna_coredump_buf_free(xdna->coredump_buf);
-	xdna->coredump_buf = cbuf;
+
+	scoped_guard(mutex, &xdna->coredump_lock)
+		swap(xdna->coredump_buf, cbuf);
+	amdxdna_coredump_buf_free(cbuf);
 	return 0;
 }
 
@@ -189,10 +192,15 @@ int amdxdna_coredump_prepare(struct amdxdna_hwctx *hwctx)
 		return 0;
 
 	if (!hwctx->coredump) {
-		hwctx->coredump = kvmalloc(amdxdna_coredump_total_buf_size(hwctx), GFP_KERNEL);
-		if (!hwctx->coredump)
+		char *dump = kvmalloc(amdxdna_coredump_total_buf_size(hwctx), GFP_KERNEL);
+
+		if (!dump)
 			return -ENOMEM;
-		hwctx->coredump_pending = false;
+
+		scoped_guard(mutex, &xdna->coredump_lock) {
+			hwctx->coredump = dump;
+			hwctx->coredump_pending = false;
+		}
 	}
 
 	/*
@@ -205,30 +213,26 @@ int amdxdna_coredump_prepare(struct amdxdna_hwctx *hwctx)
 /* Free the core dump buffer of @hwctx, with a dump not read yet. */
 void amdxdna_coredump_release(struct amdxdna_hwctx *hwctx)
 {
-	kvfree(hwctx->coredump);
-	hwctx->coredump = NULL;
-	hwctx->coredump_pending = false;
+	struct amdxdna_dev *xdna = hwctx->client->xdna;
+	char *dump;
+
+	scoped_guard(mutex, &xdna->coredump_lock) {
+		dump = hwctx->coredump;
+		hwctx->coredump = NULL;
+		hwctx->coredump_pending = false;
+	}
+	kvfree(dump);
 }
 
-/*
- * Capture a core dump of @hwctx for context recovery and save it in the
- * context, replacing a dump not read yet; if the capture fails, that dump is
- * kept. Firmware can only dump a context that still exists, so recovery
- * calls this before it destroys the context. It allocates no memory, and
- * fails while auto coredump is off.
- */
-int amdxdna_coredump_capture(struct amdxdna_hwctx *hwctx)
+static int amdxdna_coredump_capture_locked(struct amdxdna_hwctx *hwctx)
 {
 	struct amdxdna_dev *xdna = hwctx->client->xdna;
 	struct amdxdna_coredump_buf *cbuf = xdna->coredump_buf;
-	struct aie_device *aie = to_aie_dev(xdna);
 	u32 i, num_bufs;
 	int ret;
 
-	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
+	lockdep_assert_held(&xdna->coredump_lock);
 
-	if (!aie->msg_ops.get_coredump)
-		return -EOPNOTSUPP;
 	if (!cbuf || !hwctx->coredump)
 		return -ENOBUFS;
 
@@ -244,9 +248,29 @@ int amdxdna_coredump_capture(struct amdxdna_hwctx *hwctx)
 	return 0;
 }
 
+/*
+ * Capture a core dump of @hwctx for context recovery and save it in the
+ * context, replacing a dump not read yet; if the capture fails, that dump is
+ * kept. Firmware can only dump a context that still exists, so recovery
+ * calls this before it destroys the context. It allocates no memory, and
+ * fails while auto coredump is off.
+ */
+int amdxdna_coredump_capture(struct amdxdna_hwctx *hwctx)
+{
+	struct amdxdna_dev *xdna = hwctx->client->xdna;
+	struct aie_device *aie = to_aie_dev(xdna);
+
+	if (!aie->msg_ops.get_coredump)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&xdna->coredump_lock);
+	return amdxdna_coredump_capture_locked(hwctx);
+}
+
 /* True if @hwctx holds a core dump recovery captured that was not read yet. */
 bool amdxdna_coredump_pending(struct amdxdna_hwctx *hwctx)
 {
+	guard(mutex)(&hwctx->client->xdna->coredump_lock);
 	return hwctx->coredump_pending;
 }
 
@@ -269,6 +293,7 @@ static int amdxdna_get_coredump_cb(struct amdxdna_hwctx *hwctx, void *arg)
 	struct amdxdna_coredump_walk_arg *wa = arg;
 	struct amdxdna_coredump_buf *cbuf;
 	size_t total_size;
+	char *dump;
 	int ret;
 
 	if (!amdxdna_client_visible(hwctx->client)) {
@@ -284,31 +309,45 @@ static int amdxdna_get_coredump_cb(struct amdxdna_hwctx *hwctx, void *arg)
 		return -ENOSPC;
 	}
 
-	/* Read the dump recovery saved, if any. */
-	if (hwctx->coredump_pending) {
-		if (copy_to_user(wa->buf, hwctx->coredump, total_size))
-			return -EFAULT;
-		hwctx->coredump_pending = false;
-		return 0;
-	}
-
 	/*
-	 * Otherwise dump the context now, into the device's buffers while auto
-	 * coredump is on, or into buffers just for this query.
+	 * While auto coredump is off, the context has no buffer to save a dump
+	 * in: dump it now, into buffers just for this query.
 	 */
-	cbuf = xdna->coredump_buf;
-	if (!cbuf) {
+	if (!hwctx->coredump) {
 		cbuf = amdxdna_coredump_buf_alloc(xdna, amdxdna_coredump_num_bufs(hwctx));
 		if (IS_ERR(cbuf))
 			return PTR_ERR(cbuf);
+
+		ret = amdxdna_coredump_buf_fill(hwctx, cbuf);
+		if (!ret)
+			ret = amdxdna_coredump_buf_to_user(hwctx, cbuf, wa->buf);
+
+		amdxdna_coredump_buf_free(cbuf);
+		return ret;
 	}
 
-	ret = amdxdna_coredump_buf_fill(hwctx, cbuf);
-	if (!ret)
-		ret = amdxdna_coredump_buf_to_user(hwctx, cbuf, wa->buf);
+	/*
+	 * Otherwise read the dump recovery saved, capturing one now if there is
+	 * none. The context gets a new buffer in exchange for the one holding
+	 * the dump, which is then copied to user space without coredump_lock:
+	 * the copy can fault and enter memory reclaim, which may wait for a
+	 * recovery that needs the lock.
+	 */
+	dump = kvmalloc(total_size, GFP_KERNEL);
+	if (!dump)
+		return -ENOMEM;
 
-	if (cbuf != xdna->coredump_buf)
-		amdxdna_coredump_buf_free(cbuf);
+	scoped_guard(mutex, &xdna->coredump_lock) {
+		ret = hwctx->coredump_pending ? 0 : amdxdna_coredump_capture_locked(hwctx);
+		if (!ret) {
+			swap(hwctx->coredump, dump);
+			hwctx->coredump_pending = false;
+		}
+	}
+
+	if (!ret && copy_to_user(wa->buf, dump, total_size))
+		ret = -EFAULT;
+	kvfree(dump);
 	return ret;
 }
 
@@ -395,13 +434,17 @@ static int amdxdna_coredump_release_cb(struct amdxdna_hwctx *hwctx, void *arg)
  */
 void amdxdna_coredump_disable(struct amdxdna_dev *xdna)
 {
+	struct amdxdna_coredump_buf *cbuf;
 	struct amdxdna_client *client;
 
 	amdxdna_for_each_client(xdna, client)
 		amdxdna_hwctx_walk(client, NULL, NULL, amdxdna_coredump_release_cb);
 
-	amdxdna_coredump_buf_free(xdna->coredump_buf);
-	xdna->coredump_buf = NULL;
+	scoped_guard(mutex, &xdna->coredump_lock) {
+		cbuf = xdna->coredump_buf;
+		xdna->coredump_buf = NULL;
+	}
+	amdxdna_coredump_buf_free(cbuf);
 }
 
 /*
