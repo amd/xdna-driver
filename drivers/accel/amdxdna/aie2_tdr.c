@@ -14,13 +14,15 @@
  *    contexts, dumps health, and performs stop/restart. Detection uses a
  *    two-phase approach: a stall is confirmed only when no signal (from job
  *    completion or submission) has occurred across two consecutive intervals
- *    while jobs remain pending.
+ *    while jobs remain pending. Detection takes no lock; only the recovery
+ *    takes dev_lock.
  *
  * 2. Starvation detection: aie2_tdr_starvation_detect_and_recover() checks
  *    each non-realtime context for lack of progress while jobs are outstanding.
  *    A starved context is temporarily boosted to realtime priority via
- *    aie2_set_context_priority() and restored when progress resumes. It runs
- *    in a work of its own.
+ *    aie2_set_context_priority() and restored when progress resumes. It takes
+ *    dev_lock to walk the contexts, in a work of its own, so that waiting for
+ *    dev_lock never holds up the detection.
  */
 
 #include "aie2_pci.h"
@@ -31,31 +33,36 @@
 
 #define TDR_TIMEOUT_JIFF msecs_to_jiffies(tdr_timeout_ms)
 
-static int aie2_tdr_hwctx_pending(struct amdxdna_hwctx *hwctx, void *arg)
+static bool aie2_tdr_jobs_pending(struct amdxdna_dev *xdna)
 {
-	if (atomic64_read(&hwctx->job_submit_cnt) > atomic64_read(&hwctx->job_end_cnt))
-		return 1;
-
-	return 0;
+	return atomic_read(&xdna->job_inflight) > 0;
 }
 
+/*
+ * Jobs are pending, and none has been sent to or completed on the device
+ * since detection last reset tdr_status. A job that ends without reaching
+ * the device is no progress.
+ */
+static bool aie2_tdr_stalled(struct amdxdna_dev *xdna)
+{
+	return aie2_tdr_jobs_pending(xdna) &&
+	       READ_ONCE(xdna->dev_handle->tdr_status) == AIE2_TDR_WAIT;
+}
+
+/*
+ * Runs without dev_lock. tdr.progress is only touched by the TDR work, which
+ * never runs concurrently with itself.
+ */
 static bool aie2_tdr_dead_fw_detect(struct amdxdna_dev *xdna)
 {
 	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
-	struct amdxdna_client *client;
+	bool pending = aie2_tdr_jobs_pending(xdna);
 	enum aie2_tdr_status tdr;
-	int pending = 0;
-
-	/* Check if there are any pending jobs */
-	amdxdna_for_each_client(xdna, client) {
-		pending = amdxdna_hwctx_walk(client, NULL, NULL, aie2_tdr_hwctx_pending);
-		if (pending)
-			break;
-	}
 
 	tdr = READ_ONCE(ndev->tdr_status);
 	if (pending && tdr == AIE2_TDR_WAIT && ndev->tdr.progress == tdr) {
-		XDNA_ERR(xdna, "TDR timeout detected");
+		/* Start over: the next detection needs two intervals again. */
+		ndev->tdr.progress = AIE2_TDR_SIGNALED;
 		return true;
 	}
 
@@ -63,7 +70,7 @@ static bool aie2_tdr_dead_fw_detect(struct amdxdna_dev *xdna)
 		WRITE_ONCE(ndev->tdr_status, AIE2_TDR_WAIT);
 	else if (!pending)
 		/*
-		 * Avoid false positives: job_submit_cnt is incremented before
+		 * Avoid false positives: a job is counted in flight before
 		 * aie2_tdr_signal() fires in aie2_job_run(). If no jobs are
 		 * pending, treat as signaled so the next interval starts fresh.
 		 */
@@ -207,11 +214,19 @@ static void aie2_tdr_work_func(struct work_struct *work)
 	struct amdxdna_dev_hdl *ndev = container_of(tdr, struct amdxdna_dev_hdl, tdr);
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
 
-	scoped_guard(mutex, &xdna->dev_lock) {
-		if (aie2_tdr_dead_fw_detect(xdna)) {
-			XDNA_WARN(xdna, "Device isn't making progress");
+	/* Detect without dev_lock; only the recovery below needs it. */
+	if (aie2_tdr_dead_fw_detect(xdna)) {
+		XDNA_WARN(xdna, "No progress on pending jobs for two TDR intervals");
+		mutex_lock(&xdna->dev_lock);
+		/*
+		 * Waiting for dev_lock can take long, and jobs keep running
+		 * without it. Recover only if they still make no progress.
+		 */
+		if (aie2_tdr_stalled(xdna)) {
+			XDNA_ERR(xdna, "TDR timeout detected, device isn't making progress");
 			aie2_tdr_dead_fw_recover_all(xdna);
 		}
+		mutex_unlock(&xdna->dev_lock);
 	}
 
 	schedule_delayed_work(&tdr->tdr_work, TDR_TIMEOUT_JIFF);
