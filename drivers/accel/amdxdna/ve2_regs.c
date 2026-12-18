@@ -51,6 +51,7 @@ const struct amdxdna_dev_info dev_ve2_info = {
 	.partition_per_hwctx	= true,
 	.uc_per_col		= VE2_UC_PER_COL,
 	.hsa_level2_indirect	= true,
+	.mbox_uses_kva		= true,
 	.fw_feature_tbl		= ve2_fw_feature_table,
 	.cert_feature_tbl	= ve2_cert_feature_table,
 	.async_error		= &aie2ps_async_error_desc,
