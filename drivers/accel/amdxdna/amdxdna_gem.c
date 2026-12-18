@@ -16,6 +16,7 @@
 #include <linux/iosys-map.h>
 #include <linux/hmm.h>
 #include <linux/pagemap.h>
+#include <linux/sched/signal.h>
 #include <linux/swap.h>
 #include <linux/vmalloc.h>
 
@@ -1811,9 +1812,310 @@ int amdxdna_drm_get_bo_usage(struct drm_device *dev, struct amdxdna_drm_get_arra
 	return 0;
 }
 
-static int amdxdna_populate_range(struct amdxdna_gem_obj *abo)
+#ifndef HAVE_7_3_hmm_range_fault_unlocked_timeout
+/*
+ * hmm_range_fault_unlocked_timeout() is in Linux 7.3 and later. Before, do what
+ * it does with hmm_range_fault(): take mmap_lock, and retry while the range is
+ * invalidated under the fault, refreshing its notifier sequence, until
+ * @timeout jiffies have passed (0: no limit) or a fatal signal is pending.
+ *
+ * The time limit starts once the first fault returns. From 7.3 a fault that
+ * has to wait, for I/O or swap-in, drops mmap_lock, which restarts the limit;
+ * hmm_range_fault() before never drops it, so the limit would otherwise count
+ * a slow first fault and fail its first retry.
+ */
+static int hmm_range_fault_unlocked_timeout(struct hmm_range *range,
+					    unsigned long timeout)
+{
+	struct mm_struct *mm = range->notifier->mm;
+	unsigned long deadline = 0;
+	bool started = false;
+	int ret;
+
+	do {
+		if (started && timeout && time_after(jiffies, deadline))
+			return -EBUSY;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+
+		range->notifier_seq = mmu_interval_read_begin(range->notifier);
+		ret = mmap_read_lock_killable(mm);
+		if (ret)
+			return ret;
+		ret = hmm_range_fault(range);
+		mmap_read_unlock(mm);
+		if (!started) {
+			deadline = jiffies + timeout;
+			started = true;
+		}
+	} while (ret == -EBUSY);
+
+	return ret;
+}
+#endif
+
+/* Whether @page is mapped in the kernel's direct map, which a flush goes through. */
+static bool amdxdna_page_in_direct_map(struct page *page)
+{
+#ifdef CONFIG_X86
+	unsigned int level;
+	pte_t *pte;
+
+	if (PageHighMem(page))
+		return true;	/* drm_clflush_pages() maps it temporarily */
+	pte = lookup_address((unsigned long)page_address(page), &level);
+	return pte && (pte_val(*pte) & _PAGE_PRESENT);
+#else
+	return true;
+#endif
+}
+
+/*
+ * Whether the pages of @range have to be written back from the CPU caches
+ * before the device uses them. Only the aie2 parts (AMDXDNA_DEV_TYPE_KMQ) need
+ * it, as they do not snoop the CPU caches; they are x86 PCI devices, where
+ * drm_clflush_pages() works. aie4 parts and the platform parts (npu12, VE2) do
+ * not.
+ */
+static bool amdxdna_hmm_needs_flush(struct hmm_range *range)
+{
+	struct amdxdna_umap *mapp = container_of(range->notifier, struct amdxdna_umap, notifier);
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(mapp->abo)->dev);
+
+	return IS_ENABLED(CONFIG_X86) &&
+	       xdna->dev_info->device_type == AMDXDNA_DEV_TYPE_KMQ;
+}
+
+/*
+ * Pages gathered for drm_clflush_pages(), which fences before and after, so
+ * that it gets many at once. A read fault of untouched memory maps the zero
+ * page, or the subpages of the huge zero page in order, for every page of a
+ * range: a page of the folio of the previous one that is among the subpages
+ * already gathered in order from the first is skipped, so that each is flushed
+ * once. Any other page is gathered, even one seen before.
+ */
+struct amdxdna_flush_batch {
+	struct folio	*last;
+	unsigned long	done;	/* subpages 0 to done - 1 of last are gathered */
+	unsigned int	n;
+	struct page	*pages[32];
+};
+
+/* Flush the pages gathered in @b. */
+static void amdxdna_flush_batch_end(struct amdxdna_flush_batch *b)
+{
+	if (b->n)
+		drm_clflush_pages(b->pages, b->n);
+	b->n = 0;
+}
+
+static void amdxdna_flush_batch_add(struct amdxdna_flush_batch *b, struct page *page)
+{
+	struct folio *folio = page_folio(page);
+	unsigned long idx;
+
+	if (folio != b->last) {
+		b->last = folio;
+		b->done = 0;
+	}
+	idx = folio_page_idx(folio, page);
+	if (idx < b->done)
+		return;
+	if (idx == b->done)
+		b->done++;
+	b->pages[b->n++] = page;
+	if (b->n == ARRAY_SIZE(b->pages))
+		amdxdna_flush_batch_end(b);
+}
+
+/*
+ * The NPU does not snoop the CPU caches (aie2). Pages hmm_range_fault() has just
+ * put in the range may have been written by the kernel with the CPU: zeroed for
+ * a new anonymous page, copied to break copy-on-write after fork(), migrated,
+ * collapsed into a huge page, or decompressed on swap-in. Their data can still
+ * sit in dirty cache lines, so the device would read stale memory, and a later
+ * flush by user space would write those lines over the device's results. Write
+ * them back before the device uses the pages. User space cannot do it: the
+ * pages are replaced behind its back, after its last sync.
+ *
+ * The pages are the ones hmm_range_fault() stored in @range->hmm_pfns, which
+ * holds no reference on them. They stay in the range, and so cannot be freed,
+ * only as long as no invalidation runs: amdxdna_hmm_invalidate() takes
+ * notifier_lock for writing before any of them is unmapped. So they are
+ * flushed with notifier_lock held, for reading is enough, once
+ * mmu_interval_read_retry() has shown that the range was not invalidated since
+ * the fault.
+ *
+ * Every invalidation of any range takes notifier_lock for writing, so a long
+ * flush would hold up the notifiers of every client, and, while one of them
+ * waits for the lock, every submit too. Flush in batches, dropping the lock
+ * between them, and check the range again after taking it back: -EAGAIN if it
+ * was invalidated meanwhile, for the caller to fault it in again; -EINTR on a
+ * fatal signal. A page the range maps over and over, the zero page for one,
+ * is flushed once, see struct amdxdna_flush_batch.
+ *
+ * drm_clflush_pages() writes a page back through the kernel's direct map.
+ * Memory that is not in it cannot be flushed that way and would fault in the
+ * kernel: fail with -EFAULT instead, as the device cannot use the range
+ * unflushed, and user space cannot flush it either. Whether a page is in
+ * the direct map depends on the memory of the whole mapping, not on the page:
+ * memfd_secret() takes all its pages out of it, and other user memory stays in
+ * it while it is mapped. The range was registered within one VMA, and the
+ * pieces a split leaves keep its memory, so its first page tells for all of
+ * them.
+ */
+#define AMDXDNA_FLUSH_BATCH	512	/* pages flushed per notifier_lock hold */
+
+static int amdxdna_hmm_flush_range(struct amdxdna_umap *mapp)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(mapp->abo)->dev);
+	struct hmm_range *range = &mapp->range;
+	unsigned long i, npages = (range->end - range->start) >> PAGE_SHIFT;
+	struct amdxdna_flush_batch b = {};
+	int ret = 0;
+
+	if (!amdxdna_hmm_needs_flush(range))
+		return 0;
+
+	down_read(&xdna->notifier_lock);
+	for (i = 0; i < npages; i++) {
+		struct page *page;
+
+		if (!(i % AMDXDNA_FLUSH_BATCH)) {
+			if (i) {
+				/* Flush what is gathered while it is still mapped. */
+				amdxdna_flush_batch_end(&b);
+				up_read(&xdna->notifier_lock);
+				cond_resched();
+				if (fatal_signal_pending(current))
+					return -EINTR;
+				down_read(&xdna->notifier_lock);
+			}
+			if (mmu_interval_read_retry(range->notifier, range->notifier_seq)) {
+				ret = -EAGAIN;
+				break;
+			}
+		}
+
+		/* hmm_range_fault() succeeded with HMM_PFN_REQ_FAULT: every entry is a page. */
+		page = hmm_pfn_to_page(range->hmm_pfns[i]);
+		if (!i && !amdxdna_page_in_direct_map(page)) {
+			ret = -EFAULT;
+			break;
+		}
+
+		amdxdna_flush_batch_add(&b, page);
+	}
+	amdxdna_flush_batch_end(&b);
+	up_read(&xdna->notifier_lock);
+
+	return ret;
+}
+
+/*
+ * Pages faulted in per hmm_range_fault() call. Breaking copy-on-write on a
+ * page (zero page, fork(), KSM) replaces its PTE, which fires this range's own
+ * notifier and makes hmm_range_fault() return -EBUSY; it is retried from the
+ * start of its range. hmm_range_fault() faults up to the end of the page table
+ * (2 MB) before it checks the notifier, so a large range faulted in one call
+ * would be walked again from its start for every 2 MB of such pages; in
+ * chunks, only the chunk is walked again.
+ */
+#define AMDXDNA_HMM_FAULT_PAGES	32
+
+/*
+ * Fault the range of @mapp in chunk by chunk. A chunk whose fault is undone by
+ * an invalidation, which is one anywhere in the range as the chunks share its
+ * notifier, is faulted in again, within HMM_RANGE_DEFAULT_TIMEOUT per call, see
+ * amdxdna_hmm_fault_chunk(): a chunk is small, and one retried that long makes
+ * no progress, whatever the caller's own limit. Check for a fatal signal
+ * between chunks: from Linux 7.3,
+ * hmm_range_fault_unlocked_timeout() only looks for one when it has to sleep,
+ * waiting for mmap_lock or in a fault, and a large range has many chunks.
+ * Called with mapp->lock held, which keeps mapp->range and its hmm_pfns to this
+ * caller.
+ */
+/*
+ * hmm_range_fault_unlocked_timeout() calls for one chunk, at most, each with
+ * its own time limit, before the chunk is given up on.
+ */
+#define AMDXDNA_HMM_FAULT_TRIES	3
+
+/*
+ * Fault @r in with hmm_range_fault_unlocked_timeout(), and call it again when
+ * it runs out of time. Its time limit is meant for a range that keeps being
+ * invalidated, but it counts the time its first fault takes too, from Linux
+ * 7.3 on, unless the fault drops mmap_lock. A fault can take long without
+ * dropping it: breaking copy-on-write fires the range's own notifier, which
+ * waits for every job of the client, and mmu_interval_read_begin() waits for
+ * an invalidation in progress. The retry that the copy-on-write invalidation
+ * itself causes then finds no time left, and a submit failed with -ETIME
+ * because of jobs that were merely still running. A new call starts a new
+ * limit, and finds in place the pages the first one faulted in. A chunk that
+ * keeps being invalidated still gives up, after that many limits.
+ */
+static int amdxdna_hmm_fault_chunk(struct hmm_range *r, unsigned long timeout)
+{
+	int i, ret;
+
+	for (i = 0; i < AMDXDNA_HMM_FAULT_TRIES; i++) {
+		if (i && fatal_signal_pending(current))
+			return -EINTR;
+		ret = hmm_range_fault_unlocked_timeout(r, timeout);
+		if (ret != -EBUSY)
+			break;
+	}
+
+	return ret;
+}
+
+static int amdxdna_hmm_fault_chunks(struct amdxdna_umap *mapp)
+{
+	unsigned long timeout = msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT);
+	unsigned long start = mapp->range.start, end = mapp->range.end;
+	struct hmm_range r = {
+		.notifier = &mapp->notifier,
+		.default_flags = mapp->range.default_flags,
+	};
+	unsigned long addr;
+	int ret;
+
+	for (addr = start; addr < end; addr = r.end) {
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		r.start = addr;
+		r.end = min(addr + (AMDXDNA_HMM_FAULT_PAGES << PAGE_SHIFT), end);
+		r.hmm_pfns = mapp->range.hmm_pfns + ((addr - start) >> PAGE_SHIFT);
+		ret = amdxdna_hmm_fault_chunk(&r, timeout);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * Fault the invalid ranges of @abo in, and write back the CPU caches of their
+ * pages. @timeout (jiffies, 0 for no limit) bounds the passes over a range that
+ * start over because the range changed after its fault: -ETIME once the range
+ * has started over AMDXDNA_POPULATE_RETRIES times after the first and @timeout
+ * has passed since the first. Not the faulting itself, which may take long for
+ * a large range; each chunk of a pass retries within HMM_RANGE_DEFAULT_TIMEOUT,
+ * see amdxdna_hmm_fault_chunk(). A fatal signal ends the wait with -EINTR
+ * either way.
+ */
+/*
+ * Passes over a range that start over, after the first, before @timeout can
+ * end them: a pass over a large range, faulting it in and flushing it, can
+ * take longer than @timeout by itself, and must not use it all up.
+ */
+#define AMDXDNA_POPULATE_RETRIES	4
+
+static int amdxdna_populate_range(struct amdxdna_gem_obj *abo, unsigned long timeout)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	unsigned long retry_deadline = 0;
+	unsigned int retries = 0;
 	struct amdxdna_umap *mapp;
 	struct mm_struct *mm;
 	bool found;
@@ -1843,19 +2145,33 @@ again:
 		return -EFAULT;
 	}
 
-	mutex_lock(&mapp->lock);
+	ret = mutex_lock_killable(&mapp->lock);
+	if (ret)
+		goto put_mm;
+
+	/* Another caller may have faulted the range in while we waited. */
+	down_read(&xdna->notifier_lock);
+	found = mapp->invalid && !mapp->unmapped;
+	up_read(&xdna->notifier_lock);
+	if (!found) {
+		mutex_unlock(&mapp->lock);
+		amdxdna_umap_put(mapp);
+		mmput(mm);
+		goto again;
+	}
+
+	/*
+	 * Sequence of the whole range, checked under notifier_lock once all
+	 * chunks are in, before the range is flushed and marked valid: an
+	 * invalidation anywhere in the range during the pass makes the check
+	 * fail, and the range is faulted in again. Copy-on-write broken by the
+	 * first pass fails the check once; the second pass finds every page
+	 * private and writable, so it replaces nothing.
+	 */
 	mapp->range.notifier_seq = mmu_interval_read_begin(&mapp->notifier);
-	mmap_read_lock(mm);
-	ret = hmm_range_fault(&mapp->range);
-	mmap_read_unlock(mm);
+	ret = amdxdna_hmm_fault_chunks(mapp);
 	if (ret) {
 		mutex_unlock(&mapp->lock);
-		if (ret == -EBUSY) {
-			amdxdna_umap_put(mapp);
-			mmput(mm);
-			goto again;
-		}
-
 		goto put_mm;
 	}
 
@@ -1875,14 +2191,26 @@ again:
 	 * at the time of invalidation. An MMU_NOTIFY_UNMAP invalidation does not
 	 * drain: the application unmapped the range itself, and such a range is
 	 * marked unmapped and never repopulated here.
+	 *
+	 * amdxdna_hmm_flush_range() flushes the pages in batches, each with
+	 * notifier_lock held for reading, which is enough to keep an
+	 * invalidation away from them, and checks the range at each. Then
+	 * check it again with notifier_lock held for writing before marking it
+	 * valid: an invalidation that ran in between changed the pages after
+	 * they were flushed.
 	 */
+	ret = amdxdna_hmm_flush_range(mapp);
+	if (ret == -EAGAIN)
+		goto retry;
+	if (ret) {
+		mutex_unlock(&mapp->lock);
+		goto put_mm;
+	}
+
 	down_write(&xdna->notifier_lock);
 	if (mmu_interval_read_retry(&mapp->notifier, mapp->range.notifier_seq)) {
 		up_write(&xdna->notifier_lock);
-		mutex_unlock(&mapp->lock);
-		amdxdna_umap_put(mapp);
-		mmput(mm);
-		goto again;
+		goto retry;
 	}
 	mapp->invalid = false;
 	up_write(&xdna->notifier_lock);
@@ -1891,10 +2219,26 @@ again:
 	mmput(mm);
 	goto again;
 
+retry:
+	mutex_unlock(&mapp->lock);
+	amdxdna_umap_put(mapp);
+	mmput(mm);
+	if (fatal_signal_pending(current))
+		return -EINTR;
+	if (timeout) {
+		if (!retry_deadline)
+			retry_deadline = jiffies + timeout;
+		else if (++retries >= AMDXDNA_POPULATE_RETRIES &&
+			 time_after(jiffies, retry_deadline))
+			return -ETIME;
+	}
+	goto again;
+
 put_mm:
 	amdxdna_umap_put(mapp);
 	mmput(mm);
-	return ret;
+	/* hmm_range_fault_unlocked_timeout() gives -EBUSY when out of time. */
+	return ret == -EBUSY ? -ETIME : ret;
 }
 
 int amdxdna_client_populate_ranges(struct amdxdna_client *client)
@@ -1904,6 +2248,10 @@ int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 	int ret = 0;
 
 	while (true) {
+		/* Flushing a range can take long: do not keep a dying task. */
+		if (fatal_signal_pending(current))
+			return -EINTR;
+
 		down_write(&xdna->notifier_lock);
 		abo = list_first_entry_or_null(&client->hmm_ctx->bo_invalid_list,
 					       struct amdxdna_gem_obj, node);
@@ -1918,7 +2266,7 @@ int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 		if (!abo)
 			break;
 
-		ret = amdxdna_populate_range(abo);
+		ret = amdxdna_populate_range(abo, msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT));
 		if (!ret) {
 			down_write(&xdna->notifier_lock);
 			/* Re-check: notifier may have re-fired and re-added the

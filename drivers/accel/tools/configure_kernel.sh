@@ -513,6 +513,16 @@ cat >> "$OUT" <<'EOF'
 #endif
 EOF
 
+# Test hmm_range_fault_unlocked_timeout() (introduced in 7.3): faults an HMM
+# range in, taking mmap_lock itself and retrying -EBUSY until a timeout.
+try_compile HAVE_7_3_hmm_range_fault_unlocked_timeout << 'EOF'
+#include <linux/hmm.h>
+int main(void)
+{
+	return hmm_range_fault_unlocked_timeout(NULL, 1);
+}
+EOF
+
 # ---- Header trailer ----------------------------------------------------
 
 cat >> "$OUT" <<EOF
