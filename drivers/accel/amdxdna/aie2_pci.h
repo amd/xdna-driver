@@ -144,7 +144,8 @@ enum aie2_tdr_status {
 struct aie2_tdr {
 	/* TDR progress tracker, used to detect if device is making progress */
 	enum aie2_tdr_status progress;
-	struct delayed_work work;
+	struct delayed_work tdr_work;
+	struct delayed_work starvation_work;
 };
 
 struct amdxdna_dev_hdl {

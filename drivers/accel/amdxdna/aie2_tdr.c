@@ -6,8 +6,8 @@
 /*
  * AIE2 TDR (Timeout Detection and Recovery)
  *
- * A standalone TDR timer is used for AIE2 devices. A delayed_work fires
- * every tdr_timeout_ms and performs two tasks:
+ * A standalone TDR timer is used for AIE2 devices. Two delayed works fire
+ * every tdr_timeout_ms:
  *
  * 1. Dead firmware detection: aie2_tdr_dead_fw_detect() checks for a device-
  *    wide stall. On stall, aie2_tdr_dead_fw_recover_all() iterates all stuck
@@ -19,7 +19,8 @@
  * 2. Starvation detection: aie2_tdr_starvation_detect_and_recover() checks
  *    each non-realtime context for lack of progress while jobs are outstanding.
  *    A starved context is temporarily boosted to realtime priority via
- *    aie2_set_context_priority() and restored when progress resumes.
+ *    aie2_set_context_priority() and restored when progress resumes. It runs
+ *    in a work of its own.
  */
 
 #include "aie2_pci.h"
@@ -202,20 +203,30 @@ static void aie2_tdr_dead_fw_recover_all(struct amdxdna_dev *xdna)
 
 static void aie2_tdr_work_func(struct work_struct *work)
 {
-	struct aie2_tdr *tdr = container_of(work, struct aie2_tdr, work.work);
+	struct aie2_tdr *tdr = container_of(work, struct aie2_tdr, tdr_work.work);
 	struct amdxdna_dev_hdl *ndev = container_of(tdr, struct amdxdna_dev_hdl, tdr);
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
 
-	guard(mutex)(&xdna->dev_lock);
-
-	if (aie2_tdr_dead_fw_detect(xdna)) {
-		XDNA_WARN(xdna, "Device isn't making progress");
-		aie2_tdr_dead_fw_recover_all(xdna);
+	scoped_guard(mutex, &xdna->dev_lock) {
+		if (aie2_tdr_dead_fw_detect(xdna)) {
+			XDNA_WARN(xdna, "Device isn't making progress");
+			aie2_tdr_dead_fw_recover_all(xdna);
+		}
 	}
 
-	aie2_tdr_starvation_detect_and_recover(xdna);
+	schedule_delayed_work(&tdr->tdr_work, TDR_TIMEOUT_JIFF);
+}
 
-	schedule_delayed_work(&tdr->work, TDR_TIMEOUT_JIFF);
+static void aie2_tdr_starvation_work_func(struct work_struct *work)
+{
+	struct aie2_tdr *tdr = container_of(work, struct aie2_tdr, starvation_work.work);
+	struct amdxdna_dev_hdl *ndev = container_of(tdr, struct amdxdna_dev_hdl, tdr);
+	struct amdxdna_dev *xdna = ndev->aie.xdna;
+
+	scoped_guard(mutex, &xdna->dev_lock)
+		aie2_tdr_starvation_detect_and_recover(xdna);
+
+	schedule_delayed_work(&tdr->starvation_work, TDR_TIMEOUT_JIFF);
 }
 
 void aie2_tdr_start(struct amdxdna_dev *xdna)
@@ -228,8 +239,10 @@ void aie2_tdr_start(struct amdxdna_dev *xdna)
 	}
 
 	tdr->progress = AIE2_TDR_SIGNALED;
-	INIT_DELAYED_WORK(&tdr->work, aie2_tdr_work_func);
-	schedule_delayed_work(&tdr->work, TDR_TIMEOUT_JIFF);
+	INIT_DELAYED_WORK(&tdr->tdr_work, aie2_tdr_work_func);
+	INIT_DELAYED_WORK(&tdr->starvation_work, aie2_tdr_starvation_work_func);
+	schedule_delayed_work(&tdr->tdr_work, TDR_TIMEOUT_JIFF);
+	schedule_delayed_work(&tdr->starvation_work, TDR_TIMEOUT_JIFF);
 	XDNA_DBG(xdna, "TDR timer started, interval %d ms", tdr_timeout_ms);
 }
 
@@ -238,7 +251,7 @@ void aie2_tdr_start(struct amdxdna_dev *xdna)
  *
  * Called from aie2_fini() during device removal with dev_lock held.
  * Must temporarily drop dev_lock before cancel_delayed_work_sync()
- * because the TDR work function also acquires dev_lock.
+ * because both TDR work functions also acquire dev_lock.
  */
 void aie2_tdr_stop(struct amdxdna_dev *xdna)
 {
@@ -250,7 +263,8 @@ void aie2_tdr_stop(struct amdxdna_dev *xdna)
 	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
 	mutex_unlock(&xdna->dev_lock);
-	cancel_delayed_work_sync(&tdr->work);
+	cancel_delayed_work_sync(&tdr->tdr_work);
+	cancel_delayed_work_sync(&tdr->starvation_work);
 	mutex_lock(&xdna->dev_lock);
 
 	XDNA_DBG(xdna, "TDR timer stopped");
