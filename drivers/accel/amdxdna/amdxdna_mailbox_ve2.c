@@ -12,7 +12,8 @@
  *
  * Implemented here: firmware identity, CERT version, AIE geometry, the
  * partition and hardware-context opcodes, the CERT opcode timeout, and CERT
- * fault reports handed to aie4_handle_dev_event(), and the CERT log buffer.
+ * fault reports handed to aie4_handle_dev_event(), the CERT log buffer, and
+ * the AIE tile register & memory access.
  *
  * CREATE_PARTITION takes or shares an AIE column-range partition, while
  * CREATE_HW_CONTEXT creates a logical context with its own HSA queue. CERT
@@ -1393,6 +1394,82 @@ void xdna_mailbox_drain_channel(struct mailbox_channel *mailbox_chann)
 {
 }
 
+/*
+ * Read or write AIE tile registers or memory of @hw_ctx_id's partition. The
+ * context must be the one running on it, since a shared partition holds the
+ * state of whichever context CERT runs. Caller holds mb->lock.
+ */
+static int ve2_tile_rw_locked(struct mailbox *mb, u32 hw_ctx_id, bool is_read, u8 row,
+			      u8 col, u32 offset, void *buf, u32 size)
+{
+	struct ve2_part *part;
+	struct ve2_ctx *ctx;
+	int ret;
+
+	ctx = xa_load(&mb->ctxs, hw_ctx_id);
+	if (!ctx)
+		return -ENOENT;
+
+	part = ctx->part;
+	if (col >= part->num_col)
+		return -EINVAL;
+
+	mutex_lock(&part->sched_lock);
+	if (part->torn_down)
+		ret = -ENODEV;
+	else if (part->active != ctx)
+		ret = -EBUSY;
+	else if (is_read)
+		ret = ve2_aie_read(part->aie_dev, col, row, offset, size, buf);
+	else
+		ret = ve2_aie_write(part->aie_dev, col, row, offset, size, buf);
+	mutex_unlock(&part->sched_lock);
+
+	return ret < 0 ? ret : 0;
+}
+
+static int ve2_op_rw_access(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
+{
+	const struct aie4_msg_aie4_debug_access_req *req = (const void *)msg->send_data;
+	struct aie4_msg_aie4_debug_access_resp resp = { };
+	u32 val = 0;
+	int ret;
+
+	if (msg->send_size < sizeof(*req))
+		return -EINVAL;
+
+	switch (req->opcode) {
+	case AIE4_ACCESS_TYPE_REG_READ:
+		ret = ve2_tile_rw_locked(mb, req->context_id, true, req->row, req->col,
+					 req->reg_access.reg_addr, &val, sizeof(val));
+		resp.reg_rval = val;
+		break;
+	case AIE4_ACCESS_TYPE_REG_WRITE:
+		val = req->reg_access.reg_wval;
+		ret = ve2_tile_rw_locked(mb, req->context_id, false, req->row, req->col,
+					 req->reg_access.reg_addr, &val, sizeof(val));
+		break;
+	case AIE4_ACCESS_TYPE_MEM_READ:
+	case AIE4_ACCESS_TYPE_MEM_WRITE:
+		if (!req->mem_access.buffer_addr || !req->mem_access.mem_size ||
+		    req->mem_access.buffer_size < req->mem_access.mem_size)
+			return -EINVAL;
+		ret = ve2_tile_rw_locked(mb, req->context_id,
+					 req->opcode == AIE4_ACCESS_TYPE_MEM_READ,
+					 req->row, req->col, req->mem_access.mem_addr,
+					 (void *)(uintptr_t)req->mem_access.buffer_addr,
+					 req->mem_access.mem_size);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (ret)
+		return ret;
+
+	resp.status = AIE4_MSG_STATUS_SUCCESS;
+	return ve2_reply(msg, &resp, sizeof(resp));
+}
+
 bool xdna_mailbox_channel_alive(struct mailbox_channel *mb_chann)
 {
 	return mb_chann && mb_chann->started;
@@ -1445,6 +1522,9 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mailbox_chann,
 		break;
 	case AIE4_MSG_OP_CONFIGURE_HW_CONTEXT:
 		ret = ve2_op_configure_hw_context(mb, msg);
+		break;
+	case AIE4_MSG_OP_AIE_RW_ACCESS:
+		ret = ve2_op_rw_access(mb, msg);
 		break;
 	default:
 		XDNA_DBG(mb->xdna, "VE2 opcode 0x%x is not implemented", msg->opcode);

@@ -212,8 +212,19 @@ struct amdxdna_msg_buf_hdl {
 };
 
 #define to_cpu_addr(hdl, offset)  ((void *)((u8 *)(hdl)->vaddr + (offset)))
-#define to_dma_addr(hdl, offset)  ((hdl)->dma_addr + (offset))
 #define to_buf_size(hdl)          ((hdl)->size)
+
+/*
+ * Address to put into a management mailbox message for @hdl. Real firmware
+ * DMAs to the buffer via its DMA address; an in-driver emulated mailbox
+ * (dev_info->mbox_uses_kva) runs on the host CPU and dereferences the KVA.
+ */
+static inline dma_addr_t to_dma_addr(const struct amdxdna_msg_buf_hdl *hdl, size_t offset)
+{
+	if (hdl->xdna->dev_info->mbox_uses_kva)
+		return (dma_addr_t)(uintptr_t)to_cpu_addr(hdl, offset);
+	return hdl->dma_addr + offset;
+}
 
 /*
  * Cache-flush a driver DMA buffer. The x86 NPU parts are non-coherent DMA

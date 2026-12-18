@@ -192,6 +192,13 @@ struct amdxdna_dev_info {
 	/* Use two-level HSA indirect packets for distributed commands. */
 	bool				hsa_level2_indirect;
 
+	/*
+	 * Management mailbox runs in-driver on the host CPU rather than in
+	 * firmware, so mailbox messages carry kernel virtual addresses instead
+	 * of DMA addresses for amdxdna_msg_buf_hdl buffers.
+	 */
+	bool				mbox_uses_kva;
+
 	/* Asynchronous error protocol, shared by every part of an AIE generation. */
 	const struct aie_async_error_desc *async_error;
 
