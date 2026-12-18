@@ -1328,8 +1328,8 @@ void aie2_hwctx_resume_debug_bo(struct amdxdna_hwctx *hwctx)
 /*
  * Query the app health of firmware context @context_id into @report, through
  * the device's health buffer. Allocates no memory, so that TDR can call it
- * before it stops the context. Caller holds dev_lock, which serializes the
- * users of the buffer.
+ * before it stops the context. health_lock serializes the users of the
+ * buffer.
  */
 int aie2_query_app_health(struct amdxdna_dev_hdl *ndev, u32 context_id,
 			  struct app_health_report *report)
@@ -1338,8 +1338,6 @@ int aie2_query_app_health(struct amdxdna_dev_hdl *ndev, u32 context_id,
 	struct amdxdna_msg_buf_hdl *buf_hdl = ndev->health_buf;
 	struct amdxdna_dev *xdna = ndev->aie.xdna;
 	int ret;
-
-	drm_WARN_ON(&xdna->ddev, !mutex_is_locked(&xdna->dev_lock));
 
 	if (!AIE_FEATURE_ON(&ndev->aie, AIE2_APP_HEALTH)) {
 		XDNA_DBG(xdna, "App health feature not supported");
@@ -1350,6 +1348,7 @@ int aie2_query_app_health(struct amdxdna_dev_hdl *ndev, u32 context_id,
 	req.context_id = context_id;
 	req.buf_size = to_buf_size(buf_hdl);
 
+	guard(mutex)(&ndev->health_lock);
 	memset(to_cpu_addr(buf_hdl, 0), 0, sizeof(*report));
 	amdxdna_cache_flush(to_cpu_addr(buf_hdl, 0), sizeof(*report));
 	ret = aie_send_mgmt_msg_wait(&ndev->aie, &msg);
