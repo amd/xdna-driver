@@ -64,6 +64,10 @@ static int amdxdna_ve2_probe(struct auxiliary_device *auxdev,
 	if (ret)
 		return ret;
 
+	ret = drmm_mutex_init(ddev, &xdna->coredump_lock);
+	if (ret)
+		return ret;
+
 	init_rwsem(&xdna->notifier_lock);
 	INIT_LIST_HEAD(&xdna->client_list);
 	ida_init(&xdna->hwctx_ida);

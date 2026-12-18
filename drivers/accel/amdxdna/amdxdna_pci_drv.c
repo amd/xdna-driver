@@ -173,6 +173,10 @@ static int amdxdna_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
+	ret = drmm_mutex_init(ddev, &xdna->coredump_lock);
+	if (ret)
+		return ret;
+
 	/*
 	 * A VF's dev_lock is acquired in probe() while the PF still holds its
 	 * own dev_lock across pci_enable_sriov(). They are distinct instances
