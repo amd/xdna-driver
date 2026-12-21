@@ -39,5 +39,8 @@ extern const struct amdxdna_dev_info dev_npu10_vf_info;
 extern const struct amdxdna_dev_info dev_npu11_classic_info;
 extern const struct amdxdna_dev_info dev_npu11_pf_info;
 extern const struct amdxdna_dev_info dev_npu11_vf_info;
+extern const struct amdxdna_dev_info dev_npu13_classic_info;
+extern const struct amdxdna_dev_info dev_npu13_pf_info;
+extern const struct amdxdna_dev_info dev_npu13_vf_info;
 
 #endif /* _AMDXDNA_PCI_DRV_H_ */
