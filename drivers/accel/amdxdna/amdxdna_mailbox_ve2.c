@@ -14,7 +14,8 @@
  * partition and hardware-context opcodes, the CERT opcode timeout, and CERT
  * fault reports handed to aie4_handle_dev_event(), the CERT log buffer, the
  * AIE tile register & memory access, and AIE tile errors reported to the shared
- * amdxdna_error decode as a device would.
+ * amdxdna_error decode as a device would. Tile register and memory access goes
+ * through CERT's debug queue when enable_debug_queue is set.
  *
  * CREATE_PARTITION takes or shares an AIE column-range partition, while
  * CREATE_HW_CONTEXT creates a logical context with its own HSA queue. CERT
@@ -30,7 +31,9 @@
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/firmware.h>
+#include <linux/iopoll.h>
 #include <linux/ktime.h>
+#include <linux/moduleparam.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -42,6 +45,7 @@
 #include "trace/events/amdxdna.h"
 
 #include "aie4.h"
+#include "aie4_host_queue.h"
 #include "aie4_msg_priv.h"
 #include "ve2.h"
 #include "amdxdna_drv.h"
@@ -72,6 +76,7 @@
 
 /* Column field of an AIE array tile address; gives CERT its partition base. */
 #define VE2_COL_SHIFT			25
+#define VE2_ROW_SHIFT			20
 /* Shim tile (col 0, row 0) event generate register and the CERT doorbell event. */
 #define VE2_EVENT_GENERATE_REG		0x00034008
 #define VE2_USER_EVENT_ID		0xB6
@@ -142,6 +147,48 @@ static_assert(offsetof(struct ve2_cert_handshake, opcode_timeout_config) == 0xf8
 #define VE2_APP_HEALTH_MAJOR		2
 #define VE2_APP_HEALTH_MINOR		1
 
+static bool enable_debug_queue;
+module_param(enable_debug_queue, bool, 0444);
+MODULE_PARM_DESC(enable_debug_queue,
+		 "Access AIE tiles through the CERT debug queue (needs a debug-queue CERT)");
+
+/*
+ * CERT debug queue: a host queue CERT polls while a dtrace break() halts the
+ * job, so the host can read and write tiles of the halted partition and then
+ * resume it. CERT does not ring the host; it advances read_index.
+ */
+#define VE2_DBG_Q_ENTRIES		32
+#define VE2_DBG_Q_TIMEOUT_US		(5 * USEC_PER_SEC)
+#define VE2_DBG_Q_POLL_US		1000
+/* CERT opcode deadlock interval while debugging, as XRT's cert_timeout_ms sets it. */
+#define VE2_DBG_Q_CERT_TIMEOUT_MS	9999999U
+/* Packet type, the low byte of common_header.reserved. */
+#define VE2_DBG_PKT_VALID		0
+#define VE2_DBG_PKT_INVALID		1
+/* A tile write to this column resumes CERT from break(); the test ABI uses it. */
+#define VE2_DBG_EXIT_COL		3
+
+enum ve2_dbg_cmd {
+	VE2_DBG_CMD_EXIT = 11,
+	VE2_DBG_CMD_READ = 12,
+	VE2_DBG_CMD_WRITE = 13,
+};
+
+struct ve2_dbg_rw_mem {
+	u32 aie_addr;
+	u32 length;	/* in 32-bit words */
+	u32 host_addr_high;
+	u32 host_addr_low;
+};
+
+struct ve2_dbg_queue {
+	struct host_queue_header	hdr;
+	struct host_queue_packet	pkt[VE2_DBG_Q_ENTRIES];
+	u64				completion[VE2_DBG_Q_ENTRIES];
+};
+
+static_assert(sizeof(struct host_queue_header) == 0x80);
+
 struct ve2_ctx;
 
 struct ve2_part {
@@ -184,6 +231,8 @@ struct ve2_ctx {
 	u64			*read_index;
 	u64			*write_index;
 	struct ve2_log_slice	*log; /* [part->num_col], or NULL without a log buffer */
+	struct amdxdna_msg_buf_hdl *dbg_q; /* CERT debug queue, or NULL */
+	struct amdxdna_msg_buf_hdl *dbg_q_data; /* scratch DMA buffer for dbg_q */
 	u32			id;
 	bool			queued;
 	bool			faulted; /* CERT fault already reported */
@@ -286,6 +335,8 @@ static void ve2_part_free(struct mailbox *mb, struct ve2_part *part)
 static void ve2_ctx_free(struct ve2_ctx *ctx)
 {
 	kfree(ctx->log);
+	amdxdna_free_msg_buff(ctx->dbg_q_data);
+	amdxdna_free_msg_buff(ctx->dbg_q);
 	kfree(ctx);
 }
 
@@ -745,8 +796,13 @@ static int ve2_part_start_cert(struct ve2_part *part, struct ve2_ctx *ctx)
 			hs[col].hsa_addr_high = VE2_HS_ADDR_INVALID;
 			hs[col].hsa_addr_low = VE2_HS_ADDR_INVALID;
 		}
-		hs[col].dbg_hsa_addr_high = VE2_HS_ADDR_INVALID;
-		hs[col].dbg_hsa_addr_low = VE2_HS_ADDR_INVALID;
+		if (!col && ctx->dbg_q) {
+			hs[col].dbg_hsa_addr_high = upper_32_bits(ctx->dbg_q->dma_addr);
+			hs[col].dbg_hsa_addr_low = lower_32_bits(ctx->dbg_q->dma_addr);
+		} else {
+			hs[col].dbg_hsa_addr_high = VE2_HS_ADDR_INVALID;
+			hs[col].dbg_hsa_addr_low = VE2_HS_ADDR_INVALID;
+		}
 		if (ctx->log) {
 			hs[col].log_addr_high = upper_32_bits(ctx->log[col].addr);
 			hs[col].log_addr_low = lower_32_bits(ctx->log[col].addr);
@@ -755,6 +811,14 @@ static int ve2_part_start_cert(struct ve2_part *part, struct ve2_ctx *ctx)
 		hs[col].host_time_high = upper_32_bits(host_time);
 		hs[col].host_time_low = lower_32_bits(host_time);
 		hs[col].opcode_timeout_config = READ_ONCE(part->mb->cert_timeout_ms);
+		/*
+		 * A job halted at a dtrace break() waits for the host on purpose.
+		 * CERT applies its own short default for 0, so give it a long
+		 * interval instead of disabling the checker.
+		 */
+		if (ctx->dbg_q)
+			hs[col].opcode_timeout_config = max(hs[col].opcode_timeout_config,
+							    VE2_DBG_Q_CERT_TIMEOUT_MS);
 
 		hs_data[col].addr = &hs[col];
 		hs_data[col].size = sizeof(*hs);
@@ -1311,6 +1375,122 @@ static int ve2_op_configure_hw_context(struct mailbox *mb, const struct xdna_mai
 	return ve2_reply(msg, &resp, sizeof(resp));
 }
 
+static int ve2_dbg_q_alloc(struct mailbox *mb, struct ve2_ctx *ctx)
+{
+	struct ve2_dbg_queue *q;
+	int i;
+
+	ctx->dbg_q = amdxdna_alloc_msg_buff(mb->xdna, sizeof(*q));
+	if (IS_ERR(ctx->dbg_q)) {
+		int ret = PTR_ERR(ctx->dbg_q);
+
+		ctx->dbg_q = NULL;
+		return ret;
+	}
+
+	q = ctx->dbg_q->vaddr;
+	memset(q, 0, sizeof(*q));
+	q->hdr.version.major = HOST_QUEUE_MAJOR_VERSION;
+	q->hdr.version.minor = HOST_QUEUE_MINOR_VERSION;
+	q->hdr.capacity = VE2_DBG_Q_ENTRIES;
+	q->hdr.data_address = ctx->dbg_q->dma_addr + offsetof(struct ve2_dbg_queue, pkt);
+	for (i = 0; i < VE2_DBG_Q_ENTRIES; i++)
+		q->pkt[i].pkt_header.common_header.reserved = VE2_DBG_PKT_INVALID;
+	return 0;
+}
+
+/*
+ * Run one command on @ctx's debug queue and wait for CERT to consume it. CERT
+ * services the queue only while a dtrace break() halts the job. Commands are
+ * serialized by mb->lock, so the queue holds at most one at a time.
+ */
+static int ve2_dbg_q_submit(struct mailbox *mb, struct ve2_ctx *ctx, enum ve2_dbg_cmd cmd,
+			    u32 aie_addr, dma_addr_t data, u32 size)
+{
+	struct ve2_dbg_queue *q = ctx->dbg_q->vaddr;
+	struct host_queue_packet *pkt;
+	struct ve2_dbg_rw_mem *rw;
+	u64 wi = q->hdr.write_index;
+	u32 slot = wi & (VE2_DBG_Q_ENTRIES - 1);
+	u64 ri;
+	int ret;
+
+	pkt = &q->pkt[slot];
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->pkt_header.common_header.opcode = cmd;
+	pkt->pkt_header.common_header.chain_flag = CHAIN_FLG_LAST_CMD;
+	pkt->pkt_header.common_header.count = sizeof(*rw);
+	pkt->pkt_header.completion_signal = ctx->dbg_q->dma_addr +
+		offsetof(struct ve2_dbg_queue, completion) + slot * sizeof(u64);
+	rw = (struct ve2_dbg_rw_mem *)pkt->data;
+	rw->aie_addr = aie_addr;
+	rw->length = size / sizeof(u32);
+	rw->host_addr_high = upper_32_bits(data);
+	rw->host_addr_low = lower_32_bits(data);
+	pkt->pkt_header.common_header.reserved = VE2_DBG_PKT_VALID;
+
+	/* Publish the packet before the write index CERT polls. */
+	dma_wmb();
+	WRITE_ONCE(q->hdr.write_index, wi + 1);
+
+	ret = read_poll_timeout(READ_ONCE, ri, ri > wi, VE2_DBG_Q_POLL_US,
+				VE2_DBG_Q_TIMEOUT_US, false, q->hdr.read_index);
+	/* Order the read index before the data CERT wrote. */
+	dma_rmb();
+	pkt->pkt_header.common_header.reserved = VE2_DBG_PKT_INVALID;
+	if (ret)
+		XDNA_ERR(mb->xdna,
+			 "VE2 context %u debug queue cmd %u timed out, is CERT at break()?",
+			 ctx->id, cmd);
+	return ret;
+}
+
+/* Tile access through CERT's debug queue. Caller holds part->sched_lock. */
+static int ve2_dbg_q_tile_rw(struct mailbox *mb, struct ve2_ctx *ctx, bool is_read, u8 row,
+			     u8 col, u32 offset, void *buf, u32 size)
+{
+	struct ve2_dbg_queue *q = ctx->dbg_q->vaddr;
+	struct amdxdna_msg_buf_hdl *data;
+	enum ve2_dbg_cmd cmd;
+	u32 aie_addr;
+	int ret;
+
+	if (!size || !IS_ALIGNED(size, sizeof(u32)))
+		return -EINVAL;
+
+	if (offset >= BIT(VE2_ROW_SHIFT) || size > BIT(VE2_ROW_SHIFT) - offset)
+		return -EINVAL;
+
+	/* Refuse new commands while a timed-out one is still unconsumed by CERT. */
+	if (READ_ONCE(q->hdr.read_index) != q->hdr.write_index)
+		return -EBUSY;
+
+	if (!ctx->dbg_q_data || ctx->dbg_q_data->size < size) {
+		data = amdxdna_alloc_msg_buff(mb->xdna, size);
+		if (IS_ERR(data))
+			return PTR_ERR(data);
+		amdxdna_free_msg_buff(ctx->dbg_q_data);
+		ctx->dbg_q_data = data;
+	}
+	data = ctx->dbg_q_data;
+
+	aie_addr = offset + ((u32)col << VE2_COL_SHIFT) + ((u32)row << VE2_ROW_SHIFT);
+	if (is_read) {
+		cmd = VE2_DBG_CMD_READ;
+	} else if (col == VE2_DBG_EXIT_COL) {
+		cmd = VE2_DBG_CMD_EXIT;
+	} else {
+		cmd = VE2_DBG_CMD_WRITE;
+		memcpy(data->vaddr, buf, size);
+	}
+
+	ret = ve2_dbg_q_submit(mb, ctx, cmd, aie_addr, data->dma_addr, size);
+	if (!ret && is_read)
+		memcpy(buf, data->vaddr, size);
+
+	return ret;
+}
+
 static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
 {
 	const struct aie4_msg_create_hw_context_req *req = (const void *)msg->send_data;
@@ -1339,6 +1519,13 @@ static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbo
 	INIT_LIST_HEAD(&ctx->run_node);
 	ctx->part = part;
 	ctx->hsa_addr = hsa_addr;
+	if (enable_debug_queue) {
+		ret = ve2_dbg_q_alloc(mb, ctx);
+		if (ret) {
+			kfree(ctx);
+			return ret;
+		}
+	}
 	ret = xa_alloc(&mb->ctxs, &id, ctx, XA_LIMIT(1, U32_MAX), GFP_KERNEL);
 	if (ret) {
 		ve2_ctx_free(ctx);
@@ -1618,6 +1805,8 @@ static int ve2_tile_rw_locked(struct mailbox *mb, u32 hw_ctx_id, bool is_read, u
 		ret = -ENODEV;
 	else if (part->active != ctx)
 		ret = -EBUSY;
+	else if (ctx->dbg_q)
+		ret = ve2_dbg_q_tile_rw(mb, ctx, is_read, row, col, offset, buf, size);
 	else if (is_read)
 		ret = ve2_aie_read(part->aie_dev, col, row, offset, size, buf);
 	else
