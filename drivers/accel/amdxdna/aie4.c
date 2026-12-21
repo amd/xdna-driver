@@ -342,10 +342,19 @@ static int aie4_get_power_mode(struct amdxdna_client *client,
 	struct amdxdna_drm_get_power_mode mode = {};
 	struct amdxdna_dev *xdna = client->xdna;
 	struct amdxdna_dev_hdl *ndev;
-	int min;
+	int min, ret;
 
 	ndev = xdna->dev_handle;
-	mode.power_mode = ndev->pw_mode;
+	/*
+	 * Firmware applies the highest override requested by any VF.
+	 * ndev->pw_mode is only this device's own request, which resume
+	 * re-sends, so report it only when firmware cannot report the mode.
+	 */
+	ret = aie4_get_power_override(ndev, &mode.power_mode);
+	if (ret == -EOPNOTSUPP || ret == -EINVAL)
+		mode.power_mode = ndev->pw_mode;
+	else if (ret)
+		return ret;
 
 	min = min(args->buffer_size, sizeof(mode));
 	if (copy_to_user(u64_to_user_ptr(args->buffer), &mode, min))
