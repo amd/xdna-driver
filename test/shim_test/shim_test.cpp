@@ -127,6 +127,7 @@ void TEST_dbgbuf_one_per_type(device::id_type, std::shared_ptr<device>&, arg_typ
 void TEST_dbgbuf_empty_slices(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_npu_fw_time_monotonic(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_df_bw(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_df_bw_import_udmabuf(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_ctx_hysteresis_set_get(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_dpm_config_read(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_aie4_flr(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1920,6 +1921,9 @@ std::vector<test_case> test_list {
   },
   test_case{ "io test TDR: context error resets one context while another is busy", {},
     TEST_POSITIVE, {npu3, npu3vf}, {}, TEST_tdr_ctx_error_while_busy, { 8000 }
+  },
+  test_case{ "df_bw loopback on imported udmabuf BOs, output neither written nor synced", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_df_bw_import_udmabuf, {}
   },
 };
 
