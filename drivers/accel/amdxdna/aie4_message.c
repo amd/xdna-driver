@@ -96,6 +96,7 @@ static const struct aie4_role_allow aie4_runtime_cfg_allow[] = {
 	{ AIE4_RUNTIME_CONFIG_CONFIGURE_DPM_BW,		AIE4_OP_CP },
 	{ AIE4_RUNTIME_CONFIG_DPM_CAP_PERCENT_TABLE,	AIE4_OP_CP },
 	{ AIE4_RUNTIME_CONFIG_DPM_PWR_OVR_PERCENT_TABLE, AIE4_OP_CP },
+	{ AIE4_RUNTIME_CONFIG_POWER_OVERRIDE_STATUS,	AIE4_OP_CV },
 };
 
 static u32 aie4_dev_role(struct aie_device *aie)
@@ -1026,6 +1027,37 @@ int aie4_get_dpm_bw_params(struct amdxdna_dev_hdl *ndev,
 	}
 
 	*cfg = resp.cfg;
+
+	return 0;
+}
+
+int aie4_get_power_override(struct amdxdna_dev_hdl *ndev, u8 *power_mode)
+{
+	DECLARE_AIE_MSG(aie4_msg_get_power_override, AIE4_MSG_OP_GET_RUNTIME_CONFIG);
+	u32 type = AIE4_RUNTIME_CONFIG_POWER_OVERRIDE_STATUS;
+	int ret;
+
+	if (!AIE_FEATURE_ON(&ndev->aie, AIE4_POWER_OVR_STATUS) ||
+	    !aie4_role_allowed(&ndev->aie, aie4_runtime_cfg_allow,
+			       ARRAY_SIZE(aie4_runtime_cfg_allow), type)) {
+		XDNA_DBG(ndev->aie.xdna, "runtime cfg %u not supported on this device", type);
+		return -EOPNOTSUPP;
+	}
+
+	req.type = type;
+
+	ret = aie4_send_mgmt_msg_wait(&ndev->aie, &msg);
+	if (ret) {
+		XDNA_ERR(ndev->aie.xdna, "Failed to get power override: %d", ret);
+		return ret;
+	}
+
+	if (resp.power_mode > POWER_MODE_TURBO) {
+		XDNA_ERR(ndev->aie.xdna, "Invalid power override %u", resp.power_mode);
+		return -EINVAL;
+	}
+
+	*power_mode = resp.power_mode;
 
 	return 0;
 }
