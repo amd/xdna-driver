@@ -277,11 +277,34 @@ static int ve2_resume(struct amdxdna_dev *xdna)
 	return ret;
 }
 
+/*
+ * Shared aie4 requires per-hwctx partition widths in multiples of
+ * AIE4_PART_COL_ALIGN. Widen VE2 requests whose column count is not already
+ * aligned (for example a 5-column graph) to the next multiple when it fits
+ * the device, without modifying the shared aie4 core.
+ */
+static int ve2_hwctx_init(struct amdxdna_hwctx *hwctx)
+{
+	struct amdxdna_dev *xdna = hwctx->client->xdna;
+	struct amdxdna_dev_hdl *ndev = xdna->dev_handle;
+	u32 core_rows = ndev->aie.metadata.core.row_count;
+
+	if (hwctx->num_tiles && core_rows) {
+		u32 col_count = DIV_ROUND_UP(hwctx->num_tiles, core_rows);
+		u32 aligned_cols = ALIGN(col_count, AIE4_PART_COL_ALIGN);
+
+		if (aligned_cols != col_count && aligned_cols <= ndev->total_col)
+			hwctx->num_tiles = aligned_cols * core_rows;
+	}
+
+	return aie4_hwctx_init(hwctx);
+}
+
 const struct amdxdna_dev_ops ve2_ops = {
 	.init			= ve2_init,
 	.fini			= ve2_fini,
 	.debugfs_init		= aie4_debugfs_init,
-	.hwctx_init		= aie4_hwctx_init,
+	.hwctx_init		= ve2_hwctx_init,
 	.hwctx_fini		= aie4_hwctx_fini,
 	.hwctx_abort		= aie4_hwctx_abort,
 	.hwctx_config		= aie4_hwctx_config,
