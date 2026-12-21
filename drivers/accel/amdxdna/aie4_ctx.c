@@ -2022,9 +2022,10 @@ cancel_job:
  * Attach or detach the debug buffer @meta describes. @meta is a kernel copy
  * of the user descriptor.
  *
- * The buffer stays attached until user space removes it or frees the
- * hardware context. After suspend, resume or context recovery, the driver
- * configures it again on the new firmware context.
+ * The buffer stays attached until user space removes it, attaches another
+ * buffer of the same type, or frees the hardware context. After suspend,
+ * resume or context recovery, the driver configures it again on the new
+ * firmware context.
  */
 static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 				 const struct amdxdna_fw_buffer_metadata *meta,
@@ -2117,14 +2118,7 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 		goto put_obj;
 	}
 
-	/* One buffer of each type per context. */
-	if (priv->fw_buf_bo[meta->buf_type]) {
-		XDNA_DBG(xdna, "Debug buffer type %u already attached on %s",
-			 meta->buf_type, hwctx->name);
-		ret = -EBUSY;
-		goto put_obj;
-	}
-
+	/* This also rejects attaching the BO that is already attached. */
 	if (payload_bo->assigned_hwctx != AMDXDNA_INVALID_CTX_HANDLE) {
 		XDNA_DBG(xdna, "BO %u already attached to a context",
 			 meta->bo_handle);
@@ -2203,9 +2197,34 @@ static int aie4_hwctx_cfg_fw_buf(struct amdxdna_hwctx *hwctx,
 
 	/* cl->info[] is indexed by uC, so cover up to the highest one used. */
 	cl->num = FIELD_PREP(AIE4_MSG_CERT_LOG_NUM, fls64(used));
+
+	/*
+	 * A context has one buffer of each type. Attaching another one replaces
+	 * it, for example a test's own debug buffer over the one the profiler
+	 * attached at context creation. The new buffer was validated above, so
+	 * the old one is only released once the new one is configured; if
+	 * configuring the new one fails, restore the old one in firmware.
+	 */
+	if (priv->fw_buf_bo[meta->buf_type]) {
+		ret = aie4_configure_hw_context_cert_log(ndev, priv->hw_ctx_id, property, NULL);
+		if (ret)
+			goto put_obj;
+	}
+
 	ret = aie4_configure_hw_context_cert_log(ndev, priv->hw_ctx_id, property, frame);
-	if (ret)
+	if (ret) {
+		if (priv->fw_buf_bo[meta->buf_type] &&
+		    aie4_configure_hw_context_cert_log(ndev, priv->hw_ctx_id, property,
+						       priv->fw_buf_req[meta->buf_type]))
+			aie4_hwctx_put_fw_buf(hwctx, meta->buf_type);
 		goto put_obj;
+	}
+
+	if (priv->fw_buf_bo[meta->buf_type]) {
+		XDNA_DBG(xdna, "Debug buffer type %u replaced on %s",
+			 meta->buf_type, hwctx->name);
+		aie4_hwctx_put_fw_buf(hwctx, meta->buf_type);
+	}
 
 	/* Keep the lookup reference. */
 	payload_bo->assigned_hwctx = hwctx->id;
