@@ -46,13 +46,20 @@ struct amdxdna_mem {
 	 * without taking notifier_lock.
 	 */
 	u64				uva;
+	/* Table of a carveout BO, or of a user pointer BO pinned without PASID */
 	struct sg_table			*sgt;
+	/*
+	 * Pages of a user pointer BO pinned long-term, a DEV_HEAP or CMD one for
+	 * its kernel mapping and any one without PASID, and the mm they are
+	 * charged to (RLIMIT_MEMLOCK), see amdxdna_ubuf_pin(). Unpinned and
+	 * uncharged when the BO is freed.
+	 */
 	struct page			**pages;
 	unsigned long			nr_pages;
 	/*
-	 * Pages are borrowed from a Xen foreign (privcmd) mapping's page
-	 * array rather than pinned via pin_user_pages(); they are owned by
-	 * that VMA and must not be unpinned on free.
+	 * Pages borrowed from a Xen foreign (privcmd) mapping's page array, not
+	 * pinned; they must not be unpinned on free, see
+	 * amdxdna_ubuf_borrow_foreign().
 	 */
 	bool				foreign;
 	struct mm_struct		*mm;
@@ -176,6 +183,7 @@ void amdxdna_gem_obj_close(struct drm_gem_object *gobj, struct drm_file *filp);
 int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 			 struct mm_struct *mm,
 			 unsigned long addr, unsigned long len, bool writable);
+void amdxdna_mark_map_invalid(struct amdxdna_gem_obj *abo);
 void amdxdna_hmm_unregister(struct amdxdna_gem_obj *abo,
 			    struct mm_struct *mm,
 			    unsigned long addr, unsigned long len);

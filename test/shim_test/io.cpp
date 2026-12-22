@@ -14,6 +14,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -21,6 +22,10 @@
 #include <sstream>
 #include <regex>
 #include <thread>
+#include <system_error>
+#include <cstdlib>
+#include <unistd.h>
+#include <sys/mman.h>
 
 using namespace xrt_core;
 
@@ -182,6 +187,8 @@ alloc_ctrl_bo(io_test_bo& ibo, device* dev, size_t size)
   ibo.tbo = std::make_shared<bo>(dev, size, XCL_BO_FLAGS_CACHEABLE);
 }
 
+ubuf_backing ubuf_mem_backing = ubuf_backing::heap;
+
 void
 alloc_data_bo(io_test_bo& ibo, device* dev, size_t size, bool is_ubuf)
 {
@@ -197,6 +204,35 @@ alloc_data_bo(io_test_bo& ibo, device* dev, size_t size, bool is_ubuf)
   } else {
     ibo.tbo = std::make_shared<bo>(dev, size);
   }
+}
+
+/*
+ * A ubuf BO on a mapping of its own, of the kind set_ubuf_backing() selected,
+ * so a test can madvise(), mprotect() or munmap() exactly this buffer without
+ * touching other memory. It is initially filled with 0xaa.
+ */
+void
+alloc_mapped_ubuf_bo(io_test_bo& ibo, device* dev, size_t size)
+{
+  static long page_size = sysconf(_SC_PAGESIZE);
+  size_t usize = (size + page_size - 1) & ~(page_size - 1);
+
+  ibo.umem = map_ubuf_memory(usize);
+  ibo.uptr = ibo.umem.get();
+  ibo.usize = usize;
+  std::memset(ibo.uptr, 0xaa, usize);
+  ibo.tbo = std::make_shared<bo>(dev, ibo.uptr, size);
+}
+
+// alloc_data_bo(), except that a ubuf goes on its own mapping when a test
+// selected one with set_ubuf_backing().
+void
+alloc_io_data_bo(io_test_bo& ibo, device* dev, size_t size, bool is_ubuf)
+{
+  if (is_ubuf && ubuf_mem_backing != ubuf_backing::heap)
+    alloc_mapped_ubuf_bo(ibo, dev, size);
+  else
+    alloc_data_bo(ibo, dev, size, is_ubuf);
 }
 
 void
@@ -418,6 +454,129 @@ elf_init_no_arg_cmd(xrt::elf& elf, cuidx_type idx, bool dump, bo& cmd, bo& inst)
 
 } // namespace
 
+void
+set_ubuf_backing(ubuf_backing backing)
+{
+  ubuf_mem_backing = backing;
+}
+
+std::string
+ubuf_file_dir()
+{
+  const char *dir = std::getenv("XDNA_SHIM_UBUF_DIR");
+  return (dir && *dir) ? dir : "/var/tmp";
+}
+
+void
+io_test_init_runlist_cmd(bo* cmd_bo, std::vector<bo*>& cmd_bos)
+{
+  auto cmd_packet = reinterpret_cast<ert_packet *>(cmd_bo->map());
+
+  cmd_packet->state = ERT_CMD_STATE_NEW;
+  cmd_packet->count = (cmd_bos.size() * sizeof(uint64_t) +
+    sizeof(struct ert_cmd_chain_data)) / sizeof(uint32_t);
+  cmd_packet->opcode = ERT_CMD_CHAIN;
+  cmd_packet->type = ERT_SCU; /* Don't care? */
+
+  auto payload = get_ert_cmd_chain_data(cmd_packet);
+  payload->command_count = cmd_bos.size();
+  payload->submit_index = 0;
+  payload->error_index = 0;
+
+  cmd_bo->get()->reset();
+  for (size_t i = 0; i < cmd_bos.size(); i++) {
+    auto run_bo = cmd_bos[i];
+    payload->data[i] = run_bo->get()->get_properties().kmhdl;
+    cmd_bo->get()->bind_at(i, run_bo->get(), 0, run_bo->size());
+  }
+}
+
+std::shared_ptr<void>
+map_ubuf_memory(size_t size)
+{
+  int fd = -1;
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;    // heap and private_anon
+
+  if (ubuf_mem_backing == ubuf_backing::shared_anon) {
+    flags = MAP_SHARED | MAP_ANONYMOUS;
+  } else if (ubuf_mem_backing == ubuf_backing::shared_file) {
+    std::string tmpl = ubuf_file_dir() + "/xdna_ubuf_XXXXXX";
+    fd = ::mkstemp(tmpl.data());
+    if (fd < 0)
+      throw std::system_error(errno, std::generic_category(), "mkstemp " + tmpl);
+    ::unlink(tmpl.c_str());
+    if (::ftruncate(fd, static_cast<off_t>(size))) {
+      int err = errno;
+      ::close(fd);
+      throw std::system_error(err, std::generic_category(), "ftruncate ubuf file");
+    }
+    flags = MAP_SHARED;
+  }
+
+  // Put the buffer between two PROT_NONE guard pages, so it is a VMA of its
+  // own: adjacent mappings with the same flags would merge into one VMA,
+  // and munmap() of part of a VMA splits it, which also invalidates the
+  // 2 MB-aligned ranges around the split points as MMU_NOTIFY_CLEAR. The
+  // driver waits for the device on that event, so munmap() would wait for
+  // the commands on a neighbour, and madvise() and mprotect() would act on
+  // more than the buffer.
+  const size_t guard = sysconf(_SC_PAGESIZE);
+  void *r = ::mmap(nullptr, size + 2 * guard, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (r == MAP_FAILED) {
+    int err = errno;
+    if (fd >= 0)
+      ::close(fd);
+    throw std::system_error(err, std::generic_category(), "mmap ubuf guard");
+  }
+  auto *base = static_cast<char *>(r) + guard;
+  void *p = ::mmap(base, size, PROT_READ | PROT_WRITE, flags | MAP_FIXED, fd, 0);
+  int err = errno;
+  if (fd >= 0)
+    ::close(fd);    // the mapping keeps the file
+  if (p == MAP_FAILED) {
+    ::munmap(r, size + 2 * guard);
+    throw std::system_error(err, std::generic_category(), "mmap ubuf");
+  }
+  // A guard page may have merged with a neighbour's, but a VMA of a few
+  // pages is never split around a 2 MB-aligned range.
+  return std::shared_ptr<void>(p, [size, guard](void *q) {
+    ::munmap(static_cast<char *>(q) - guard, size + 2 * guard);
+  });
+}
+
+namespace {
+
+// Whether the driver tracks user pointer BOs on @dev with HMM: it reports
+// the device address of one as its user address only then, with PASID.
+bool
+ubuf_tracked_with_hmm(device* dev)
+{
+  const size_t size = sysconf(_SC_PAGESIZE);
+  void *p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED)
+    throw std::system_error(errno, std::generic_category(), "mmap probe ubuf");
+  std::shared_ptr<void> mem(p, [size](void *q) { ::munmap(q, size); });
+  bo probe{dev, p, size};
+  return probe.paddr() == reinterpret_cast<uint64_t>(p);
+}
+
+}
+
+void
+require_ubuf_hmm(device* dev)
+{
+  if (!ubuf_tracked_with_hmm(dev))
+    throw test_skip("user pointer BOs are pinned without PASID, not tracked with HMM");
+}
+
+void
+require_ubuf_pinned(device* dev)
+{
+  if (ubuf_tracked_with_hmm(dev))
+    throw test_skip("user pointer BOs are tracked with HMM (PASID), not pinned (force_iova)");
+}
+
 std::unique_ptr<io_test_bo_set_base>
 create_bo_set_for_device(device* dev, bool use_ubuf, const char* tag, const flow_type* flow)
 {
@@ -466,6 +625,19 @@ init_cmd(hw_ctx& hwctx, bool dump)
   cache_cmd_header();
 }
 
+void
+io_test_bo_set_base::
+clear_output()
+{
+  auto& ibo = m_bo_array[IO_TEST_BO_OUTPUT];
+  if (!ibo.tbo)
+    return;
+  std::memset(ibo.tbo->map(), 0, ibo.tbo->size());
+  // The device is not cache coherent on every part (aie2): write the zeros
+  // back now, or a later cache flush could write them over its result.
+  ibo.tbo->get()->sync(buffer_handle::direction::host2device, ibo.tbo->size(), 0);
+}
+
 io_test_bo_set_base::
 io_test_bo_set_base(device* dev, const std::string& tag, const flow_type* flow) :
   m_bo_array{}
@@ -492,7 +664,7 @@ create_data_bo_from_file(io_test_bo& ibo, const std::string filename, int flags)
     if (dbuf)
       alloc_ctrl_bo(ibo, m_dev, size);
     else
-      alloc_data_bo(ibo, m_dev, size, ubuf);
+      alloc_io_data_bo(ibo, m_dev, size, ubuf);
     if (!nofill)
       init_bo(ibo, file);
   } else if (!opt) {
@@ -549,24 +721,24 @@ io_test_bo_set(device* dev, const std::string& tag, bool use_ubuf, const flow_ty
       break;
     case IO_TEST_BO_INPUT:
       ibo.init_offset = IFM_DIRTY_BYTES(tp);
-      alloc_data_bo(ibo, m_dev, IFM_SIZE(tp), use_ubuf);
+      alloc_io_data_bo(ibo, m_dev, IFM_SIZE(tp), use_ubuf);
       init_bo(ibo, m_local_data_path + ifm_file);
       break;
     case IO_TEST_BO_PARAMETERS:
-      alloc_data_bo(ibo, m_dev, PARAM_SIZE(tp), use_ubuf);
+      alloc_io_data_bo(ibo, m_dev, PARAM_SIZE(tp), use_ubuf);
       init_bo(ibo, m_local_data_path + param_file);
       break;
     case IO_TEST_BO_OUTPUT:
-      alloc_data_bo(ibo, m_dev, OFM_SIZE(tp), use_ubuf);
+      alloc_io_data_bo(ibo, m_dev, OFM_SIZE(tp), use_ubuf);
       break;
     case IO_TEST_BO_INTERMEDIATE:
-      alloc_data_bo(ibo, m_dev, OFM_SIZE(tp), use_ubuf);
+      alloc_io_data_bo(ibo, m_dev, OFM_SIZE(tp), use_ubuf);
       break;
     case IO_TEST_BO_MC_CODE:
       // Do not support patching MC_CODE. */
       if (MC_CODE_SIZE(tp))
         throw std::runtime_error("MC_CODE_SIZE is non zero!!!");
-      alloc_data_bo(ibo, m_dev, DUMMY_MC_CODE_BUFFER_SIZE, use_ubuf);
+      alloc_io_data_bo(ibo, m_dev, DUMMY_MC_CODE_BUFFER_SIZE, use_ubuf);
       break;
     default:
       break;
@@ -707,7 +879,7 @@ elf_full_multi_uc_io_test_bo_set(device* dev, const std::string& tag, const flow
 }
 
 elf_preempt_io_test_bo_set::
-elf_preempt_io_test_bo_set(device* dev, const std::string& tag, const flow_type* flow)
+elf_preempt_io_test_bo_set(device* dev, const std::string& tag, const flow_type* flow, bool use_ubuf)
   : io_test_bo_set_base(dev, tag, flow)
   , m_is_full_elf(get_flow_type(dev, tag.empty() ? nullptr : tag.c_str(), m_flow) == PREEMPT_FULL_ELF)
   , m_is_aie4(false)
@@ -737,6 +909,8 @@ elf_preempt_io_test_bo_set(device* dev, const std::string& tag, const flow_type*
       get_fine_preemption_checkpoints(m_local_data_path + "ml_txn.bin");
   }
 
+  const int ubuf_flag = use_ubuf ? m_FLAG_USR_BUF : 0;
+
   for (int i = 0; i < IO_TEST_BO_MAX_TYPES; i++) {
     auto& ibo = m_bo_array[i];
     auto type = static_cast<io_test_bo_type>(i);
@@ -760,16 +934,16 @@ elf_preempt_io_test_bo_set(device* dev, const std::string& tag, const flow_type*
       create_ctrl_bo_from_elf(ibo, elf_patcher::buf_type::preempt_restore);
       break;
     case IO_TEST_BO_INPUT:
-      create_data_bo_from_file(ibo, "ifm.bin", 0);
+      create_data_bo_from_file(ibo, "ifm.bin", ubuf_flag);
       break;
     case IO_TEST_BO_PARAMETERS:
-      create_data_bo_from_file(ibo, "wts.bin", m_FLAG_OPT);
+      create_data_bo_from_file(ibo, "wts.bin", m_FLAG_OPT | ubuf_flag);
       break;
     case IO_TEST_BO_2ND_PARAMETERS:
-      create_data_bo_from_file(ibo, "wts_2nd.bin", m_FLAG_OPT);
+      create_data_bo_from_file(ibo, "wts_2nd.bin", m_FLAG_OPT | ubuf_flag);
       break;
     case IO_TEST_BO_OUTPUT:
-      create_data_bo_from_file(ibo, "ofm.bin", m_FLAG_NO_FILL);
+      create_data_bo_from_file(ibo, "ofm.bin", m_FLAG_NO_FILL | ubuf_flag);
       break;
     case IO_TEST_BO_CTRL_PKT_PM:
       create_data_bo_from_file(ibo, "pm_ctrlpkt.bin", m_FLAG_OPT);
@@ -927,11 +1101,14 @@ sync_before_run()
 
     switch(i) {
     case IO_TEST_BO_INPUT:
+    case IO_TEST_BO_PARAMETERS:
+    case IO_TEST_BO_MC_CODE:
+      if (m_sync_inputs)
+        ibo->tbo->get()->sync(buffer_handle::direction::host2device, ibo->tbo->size(), 0);
+      break;
     case IO_TEST_BO_INSTRUCTION:
     case IO_TEST_BO_SAVE_INSTRUCTION:
     case IO_TEST_BO_RESTORE_INSTRUCTION:
-    case IO_TEST_BO_PARAMETERS:
-    case IO_TEST_BO_MC_CODE:
     case IO_TEST_BO_CTRL_PKT_PM:
     case IO_TEST_BO_SCRATCH_PAD:
     case IO_TEST_BO_2ND_PARAMETERS:
@@ -943,6 +1120,13 @@ sync_before_run()
       break;
     }
   }
+}
+
+void
+io_test_bo_set_base::
+set_sync_inputs(bool sync)
+{
+  m_sync_inputs = sync;
 }
 
 void
