@@ -307,9 +307,8 @@ int aie4_setup_aie(struct amdxdna_dev_hdl *ndev)
 	}
 
 	/*
-	 * VE2 leaves register_async_event unset: its mailbox has no
-	 * ASYNC_EVENT_REPORT opcode, so it has no pool and reports no tile
-	 * errors.
+	 * Without a register_async_event op there is no ASYNC_EVENT_REPORT
+	 * opcode, so no report buffer is armed with firmware.
 	 */
 	if (!ndev->aie.xdna->dev_info->ops->register_async_event) {
 		XDNA_DBG(ndev->aie.xdna, "Async event registration is not supported");

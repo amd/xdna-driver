@@ -20,29 +20,6 @@
 #include "amdxdna_error.h"
 #include "amdxdna_drv.h"
 
-/*
- * The AIE tile error report payload layout below is defined by the AIE device
- * and is common to the aie2 and aie4 firmware. The categorization of an
- * event_id (which category / driver error number it maps to) is specific to the
- * AIE generation, so it is NOT here: each back end supplies its own tables via
- * struct aie_async_error_desc.luts.
- */
-
-/* Do not pack, unless the AIE side changes */
-struct aie_error {
-	__u8			row;
-	__u8			col;
-	__u32			mod_type;
-	__u8			event_id;
-};
-
-struct aie_err_info {
-	u32			err_cnt;
-	u32			ret_code;
-	u32			rsvd;
-	struct aie_error	payload[] __counted_by(err_cnt);
-};
-
 /* Mailbox async response header. status and type are at fixed offsets. */
 struct amdxdna_async_event_resp {
 	u32			status;
@@ -293,9 +270,9 @@ static bool amdxdna_aie_backtrack_and_cache(struct aie_device *aie,
  * Decode an AIE tile error report and cache the last error. A report that
  * cannot be parsed is logged and dropped; the caller has already re-armed the
  * slot. amdxdna_aie_backtrack_and_cache() takes dev_lock for the caching.
+ * Returns true if the last error was cached.
  */
-static void amdxdna_aie_decode_tile_error(struct aie_device *aie,
-					  void *vaddr, u32 buf_size)
+bool amdxdna_aie_decode_tile_error(struct aie_device *aie, void *vaddr, u32 buf_size)
 {
 	struct amdxdna_dev *xdna = aie->xdna;
 	struct aie_err_info *info = vaddr;
@@ -304,7 +281,7 @@ static void amdxdna_aie_decode_tile_error(struct aie_device *aie,
 	/* The header read and max_err subtraction below need a full header. */
 	if (unlikely(buf_size < sizeof(*info))) {
 		XDNA_WARN(xdna, "Report buffer too small, %u bytes", buf_size);
-		return;
+		return false;
 	}
 
 	XDNA_DBG(xdna, "Error count %d return code %d", info->err_cnt, info->ret_code);
@@ -317,11 +294,15 @@ static void amdxdna_aie_decode_tile_error(struct aie_device *aie,
 		 * into a panic.
 		 */
 		XDNA_WARN(xdna, "Error count too large %u", info->err_cnt);
-		return;
+		return false;
 	}
 
-	if (!amdxdna_aie_backtrack_and_cache(aie, info->payload, info->err_cnt))
+	if (!amdxdna_aie_backtrack_and_cache(aie, info->payload, info->err_cnt)) {
 		XDNA_WARN(xdna, "No valid AIE error column found in report");
+		return false;
+	}
+
+	return true;
 }
 
 static int amdxdna_async_error_cb(void *handle, void __iomem *data, size_t size)
