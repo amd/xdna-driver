@@ -1003,6 +1003,7 @@ static void ve2_hwctx_poll_timer(struct timer_list *t)
 {
 	struct amdxdna_ctx_priv *vp = timer_container_of(vp, t, event_timer);
 
+	trace_xdna_poll_tick(vp->hwctx->name, vp->hwctx->id);
 	wake_up_interruptible_all(&vp->waitq);
 	ve2_hwctx_queue_completion(vp->hwctx);
 	mod_timer(&vp->event_timer, jiffies + CTX_TIMER);

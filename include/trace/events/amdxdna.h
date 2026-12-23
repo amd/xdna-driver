@@ -270,6 +270,20 @@ TRACE_EVENT(xdna_irq_exit,
 		      __entry->read_index, __entry->write_index)
 );
 
+TRACE_EVENT(xdna_poll_tick,
+	    TP_PROTO(const char *name, u32 hwctx_id),
+
+	    TP_ARGS(name, hwctx_id),
+
+	    TP_STRUCT__entry(__string(name, name)
+			     __field(u32, hwctx_id)),
+
+	    TP_fast_assign(__assign_str(name);
+			   __entry->hwctx_id = hwctx_id;),
+
+	    TP_printk("%s: hwctx=%u", __get_str(name), __entry->hwctx_id)
+);
+
 TRACE_EVENT(xdna_cmd_submit,
 	    TP_PROTO(const char *name, u32 hwctx_id, u64 seq, u32 op),
 
