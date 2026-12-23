@@ -73,6 +73,18 @@ create_configure_subcommand()
   return {"configure", "Device and host configuration", "common", std::move(configure_suboptions)};
 }
 
+xrt_core::smi::subcommand
+create_advanced_subcommand()
+{
+  // Only aie-clock is listed: this shim does not implement the queries behind the other advanced options.
+  std::map<std::string, std::shared_ptr<xrt_core::smi::option>> advanced_suboptions;
+  advanced_suboptions.emplace("device", std::make_shared<xrt_core::smi::option>("device", "d", "The Bus:Device.Function (e.g., 0000:d8:00.0) device of interest", "common", "", "string"));
+  advanced_suboptions.emplace("help", std::make_shared<xrt_core::smi::option>("help", "h", "Help to use this sub-command", "common", "", "none"));
+  advanced_suboptions.emplace("aie-clock", std::make_shared<xrt_core::smi::option>("aie-clock", "", "AIE clock frequency operations", "common", "", "string", true));
+
+  return {"advanced", "Low level command operations", "hidden", std::move(advanced_suboptions)};
+}
+
 std::string
 get_smi_config()
 {
@@ -83,6 +95,7 @@ get_smi_config()
   smi_instance->add_subcommand("validate", create_validate_subcommand());
   smi_instance->add_subcommand("examine", create_examine_subcommand());
   smi_instance->add_subcommand("configure", create_configure_subcommand());
+  smi_instance->add_subcommand("advanced", create_advanced_subcommand());
 
   return smi_instance->build_json();
 }
