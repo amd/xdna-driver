@@ -12,9 +12,9 @@
  *
  * Implemented here: firmware identity, CERT version, AIE geometry, the
  * partition and hardware-context opcodes, the CERT opcode timeout, and CERT
- * fault reports handed to aie4_handle_dev_event(), the CERT log buffer, the
- * AIE tile register & memory access, and AIE tile errors reported to the shared
- * amdxdna_error decode as a device would.
+ * fault reports handed to aie4_handle_dev_event(), the CERT log and debug
+ * buffers, the AIE tile register & memory access, and AIE tile errors reported
+ * to the shared amdxdna_error decode as a device would.
  *
  * CREATE_PARTITION takes or shares an AIE column-range partition, while
  * CREATE_HW_CONTEXT creates a logical context with its own HSA queue. CERT
@@ -112,9 +112,14 @@ struct ve2_cert_handshake {
 	u32 reserved2[7];
 	u32 dbg_hsa_addr_high;
 	u32 dbg_hsa_addr_low;
-	u32 reserved3[39];
+	u32 dbg_buf_addr_high;		/* CERT debug buffer of this column's uC */
+	u32 dbg_buf_addr_low;
+	u32 dbg_buf_size;
+	u32 reserved3[5];
+	u32 save_dbg_buf_offset;	/* CERT's write offset into the debug buffer */
+	u32 reserved4[30];
 	u32 opcode_timeout_config;	/* CERT opcode deadlock interval, ms; 0 = off */
-	u32 reserved4[2];
+	u32 reserved5[2];
 };
 
 static_assert(sizeof(struct ve2_cert_handshake) == 0x104);
@@ -123,6 +128,8 @@ static_assert(offsetof(struct ve2_cert_handshake, cert_idle_status) == 0x1c);
 static_assert(offsetof(struct ve2_cert_handshake, log_addr_high) == 0x24);
 static_assert(offsetof(struct ve2_cert_handshake, host_time_high) == 0x30);
 static_assert(offsetof(struct ve2_cert_handshake, dbg_hsa_addr_high) == 0x54);
+static_assert(offsetof(struct ve2_cert_handshake, dbg_buf_addr_high) == 0x5c);
+static_assert(offsetof(struct ve2_cert_handshake, save_dbg_buf_offset) == 0x7c);
 static_assert(offsetof(struct ve2_cert_handshake, opcode_timeout_config) == 0xf8);
 
 /* Handshake offsets of the per-uC health fields. */
@@ -170,10 +177,14 @@ struct ve2_part {
  * remains owned by aie4; the pointers registered at doorbell setup are used
  * only to verify the active queue is drained during teardown.
  */
-/* CERT log buffer slice of one column's uC. */
-struct ve2_log_slice {
+/*
+ * Firmware buffer slice of one column's uC. save_off is only used by the debug
+ * buffer: CERT's write offset when it last stopped, restored on the next start.
+ */
+struct ve2_buf_slice {
 	u64			addr;
 	u32			size;
+	u32			save_off;
 };
 
 struct ve2_ctx {
@@ -183,7 +194,8 @@ struct ve2_ctx {
 	u64			hsa_addr;
 	u64			*read_index;
 	u64			*write_index;
-	struct ve2_log_slice	*log; /* [part->num_col], or NULL without a log buffer */
+	struct ve2_buf_slice	*log; /* [part->num_col], or NULL without a log buffer */
+	struct ve2_buf_slice	*dbg; /* [part->num_col], or NULL without a debug buffer */
 	u32			id;
 	bool			queued;
 	bool			faulted; /* CERT fault already reported */
@@ -286,6 +298,7 @@ static void ve2_part_free(struct mailbox *mb, struct ve2_part *part)
 static void ve2_ctx_free(struct ve2_ctx *ctx)
 {
 	kfree(ctx->log);
+	kfree(ctx->dbg);
 	kfree(ctx);
 }
 
@@ -716,6 +729,31 @@ static int ve2_op_destroy_partition(struct mailbox *mb, const struct xdna_mailbo
 }
 
 /*
+ * CERT keeps writing the debug buffer as a ring. Before the handshake is
+ * rewritten, remember where it stopped so the context resumes from there when
+ * it is started again.
+ */
+static void ve2_part_save_dbg_off(struct ve2_part *part)
+{
+	struct ve2_ctx *old = part->active;
+	u32 col;
+
+	if (!old || !old->dbg)
+		return;
+
+	for (col = 0; col < part->num_col; col++) {
+		u32 off;
+
+		if (ve2_aie_priv_read(part->aie_dev,
+				      ((size_t)col << VE2_COL_SHIFT) + VE2_CERT_HANDSHAKE_OFF +
+				      offsetof(struct ve2_cert_handshake, save_dbg_buf_offset),
+				      sizeof(off), &off))
+			continue;
+		old->dbg[col].save_off = off;
+	}
+}
+
+/*
  * Write the CERT handshake into every column of @part, then wake the lead uC.
  * Only the lead column runs the host queue of @ctx.
  */
@@ -726,6 +764,8 @@ static int ve2_part_start_cert(struct ve2_part *part, struct ve2_ctx *ctx)
 	u64 host_time = ktime_get_ns();
 	u32 col;
 	int ret;
+
+	ve2_part_save_dbg_off(part);
 
 	hs = kcalloc(part->num_col, sizeof(*hs), GFP_KERNEL);
 	hs_data = kcalloc(part->num_col, sizeof(*hs_data), GFP_KERNEL);
@@ -751,6 +791,12 @@ static int ve2_part_start_cert(struct ve2_part *part, struct ve2_ctx *ctx)
 			hs[col].log_addr_high = upper_32_bits(ctx->log[col].addr);
 			hs[col].log_addr_low = lower_32_bits(ctx->log[col].addr);
 			hs[col].log_buf_size = ctx->log[col].size;
+		}
+		if (ctx->dbg) {
+			hs[col].dbg_buf_addr_high = upper_32_bits(ctx->dbg[col].addr);
+			hs[col].dbg_buf_addr_low = lower_32_bits(ctx->dbg[col].addr);
+			hs[col].dbg_buf_size = ctx->dbg[col].size;
+			hs[col].save_dbg_buf_offset = ctx->dbg[col].save_off;
 		}
 		hs[col].host_time_high = upper_32_bits(host_time);
 		hs[col].host_time_low = lower_32_bits(host_time);
@@ -1239,17 +1285,17 @@ static int ve2_op_set_runtime_cfg(struct mailbox *mb, const struct xdna_mailbox_
 }
 
 /*
- * Set or clear the CERT log buffer of @ctx. VE2 has one uC per column, so
- * entry i of the request is column i of the partition. CERT reads the buffer
- * address from its handshake when it starts, so the active context is
- * restarted to pick it up, which is only safe while it has no command in
- * flight.
+ * Set or clear the buffer behind @slot, the log or debug buffer of @ctx. VE2
+ * has one uC per column, so entry i of the request is column i of the
+ * partition. CERT reads the buffer address from its handshake when it starts,
+ * so the active context is restarted to pick it up, which is only safe while
+ * it has no command in flight.
  */
-static int ve2_ctx_set_log(struct ve2_ctx *ctx,
+static int ve2_ctx_set_buf(struct ve2_ctx *ctx, struct ve2_buf_slice **slot,
 			   const struct aie4_msg_configure_hw_context_req *req, size_t size)
 {
 	struct ve2_part *part = ctx->part;
-	struct ve2_log_slice *log = NULL;
+	struct ve2_buf_slice *buf = NULL;
 	u32 num = FIELD_GET(AIE4_MSG_CERT_LOG_NUM, req->cert_logging.num);
 	u32 i;
 	int ret = 0;
@@ -1258,12 +1304,12 @@ static int ve2_ctx_set_log(struct ve2_ctx *ctx,
 		return -EINVAL;
 
 	if (num) {
-		log = kcalloc(part->num_col, sizeof(*log), GFP_KERNEL);
-		if (!log)
+		buf = kcalloc(part->num_col, sizeof(*buf), GFP_KERNEL);
+		if (!buf)
 			return -ENOMEM;
 		for (i = 0; i < num; i++) {
-			log[i].addr = req->cert_logging.info[i].paddr;
-			log[i].size = req->cert_logging.info[i].size;
+			buf[i].addr = req->cert_logging.info[i].paddr;
+			buf[i].size = req->cert_logging.info[i].size;
 		}
 	}
 
@@ -1273,13 +1319,13 @@ static int ve2_ctx_set_log(struct ve2_ctx *ctx,
 	} else if (part->active == ctx && ctx->read_index && !ve2_ctx_queue_drained(ctx)) {
 		ret = -EBUSY;
 	} else {
-		swap(ctx->log, log);
+		swap(*slot, buf);
 		if (part->active == ctx)
 			ret = ve2_part_start_cert(part, ctx);
 	}
 	mutex_unlock(&part->sched_lock);
 
-	kfree(log);
+	kfree(buf);
 	return ret;
 }
 
@@ -1299,7 +1345,10 @@ static int ve2_op_configure_hw_context(struct mailbox *mb, const struct xdna_mai
 
 	switch (req->property) {
 	case AIE4_CONFIGURE_HW_CONTEXT_PROPERTY_CERT_LOG_BUFFER:
-		ret = ve2_ctx_set_log(ctx, req, msg->send_size);
+		ret = ve2_ctx_set_buf(ctx, &ctx->log, req, msg->send_size);
+		break;
+	case AIE4_CONFIGURE_HW_CONTEXT_PROPERTY_CERT_DEBUG_BUFFER:
+		ret = ve2_ctx_set_buf(ctx, &ctx->dbg, req, msg->send_size);
 		break;
 	default:
 		return -EOPNOTSUPP;
