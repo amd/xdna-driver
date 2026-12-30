@@ -58,6 +58,12 @@ MODULE_FIRMWARE("amdnpu/17f1_15/npu.rsa.sbin");
 MODULE_FIRMWARE("amdnpu/17f1_15/cert.rsa.sbin");
 MODULE_FIRMWARE("amdnpu/17f1_15/npu.lms.sbin");
 MODULE_FIRMWARE("amdnpu/17f1_15/cert.lms.sbin");
+MODULE_FIRMWARE("amdnpu/17f1_16/npu.dev.sbin");
+MODULE_FIRMWARE("amdnpu/17f1_16/cert.dev.sbin");
+MODULE_FIRMWARE("amdnpu/17f1_16/npu.rsa.sbin");
+MODULE_FIRMWARE("amdnpu/17f1_16/cert.rsa.sbin");
+MODULE_FIRMWARE("amdnpu/17f1_16/npu.lms.sbin");
+MODULE_FIRMWARE("amdnpu/17f1_16/cert.lms.sbin");
 MODULE_FIRMWARE("amdnpu/17f2_10/npu.dev.sbin");
 MODULE_FIRMWARE("amdnpu/17f2_10/cert.dev.sbin");
 MODULE_FIRMWARE("amdnpu/17f2_10/npu.rsa.sbin");
@@ -80,6 +86,12 @@ MODULE_FIRMWARE("amdnpu/17f2_15/npu.rsa.sbin");
 MODULE_FIRMWARE("amdnpu/17f2_15/cert.rsa.sbin");
 MODULE_FIRMWARE("amdnpu/17f2_15/npu.lms.sbin");
 MODULE_FIRMWARE("amdnpu/17f2_15/cert.lms.sbin");
+MODULE_FIRMWARE("amdnpu/17f2_16/npu.dev.sbin");
+MODULE_FIRMWARE("amdnpu/17f2_16/cert.dev.sbin");
+MODULE_FIRMWARE("amdnpu/17f2_16/npu.rsa.sbin");
+MODULE_FIRMWARE("amdnpu/17f2_16/cert.rsa.sbin");
+MODULE_FIRMWARE("amdnpu/17f2_16/npu.lms.sbin");
+MODULE_FIRMWARE("amdnpu/17f2_16/cert.lms.sbin");
 MODULE_FIRMWARE("amdnpu/1b0a_00/npu.dev.sbin");
 MODULE_FIRMWARE("amdnpu/1b0a_00/cert.dev.sbin");
 MODULE_FIRMWARE("amdnpu/1b0b_00/npu.dev.sbin");
@@ -124,6 +136,9 @@ static const struct amdxdna_device_id amdxdna_ids[] = {
 	{ 0x17f1, 0x15, &dev_npu11_classic_info },
 	{ 0x17f2, 0x15, &dev_npu11_pf_info },
 	{ 0x17f3, 0x15, &dev_npu11_vf_info },
+	{ 0x17f1, 0x16, &dev_npu13_classic_info },
+	{ 0x17f2, 0x16, &dev_npu13_pf_info },
+	{ 0x17f3, 0x16, &dev_npu13_vf_info },
 	{0}
 };
 
