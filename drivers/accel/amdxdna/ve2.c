@@ -34,6 +34,7 @@
 #include "amdxdna_gem.h"
 #include "amdxdna_mailbox.h"
 #include "amdxdna_pm.h"
+#include "ve2_trace.h"
 
 /*
  * Test-only maximum AIE column window. partition_arbitration loads the module
@@ -301,6 +302,30 @@ static int ve2_hwctx_init(struct amdxdna_hwctx *hwctx)
 	return aie4_hwctx_init(hwctx);
 }
 
+static int ve2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, u64 *seq)
+{
+	int ret;
+
+	trace_xdna_cmd_submit_start(READ_ONCE(hwctx->priv->hw_ctx_id));
+	ret = aie4_cmd_submit(hwctx, job, seq);
+	if (!ret)
+		trace_xdna_cmd_submit(READ_ONCE(hwctx->priv->hw_ctx_id), *seq);
+	return ret;
+}
+
+static int ve2_cmd_wait(struct amdxdna_hwctx *hwctx, u64 seq, u32 timeout)
+{
+	u32 id = READ_ONCE(hwctx->priv->hw_ctx_id);
+	int ret;
+
+	trace_xdna_cmd_wait_start(id, seq);
+	ret = aie4_cmd_wait(hwctx, seq, timeout);
+	if (!ret)
+		trace_xdna_queue_read_index(id, seq, READ_ONCE(*hwctx->priv->umq_read_index));
+	trace_xdna_cmd_wait_done(id, seq, ret);
+	return ret;
+}
+
 const struct amdxdna_dev_ops ve2_ops = {
 	.init			= ve2_init,
 	.fini			= ve2_fini,
@@ -309,8 +334,8 @@ const struct amdxdna_dev_ops ve2_ops = {
 	.hwctx_fini		= aie4_hwctx_fini,
 	.hwctx_abort		= aie4_hwctx_abort,
 	.hwctx_config		= aie4_hwctx_config,
-	.cmd_submit		= aie4_cmd_submit,
-	.cmd_wait		= aie4_cmd_wait,
+	.cmd_submit		= ve2_cmd_submit,
+	.cmd_wait		= ve2_cmd_wait,
 	.get_aie_info		= aie4_get_info,
 	.set_aie_state		= aie4_set_state,
 	.get_array		= aie4_get_array,

@@ -53,6 +53,9 @@
 #include "amdxdna_mailbox.h"
 #include "ve2_aie.h"
 
+#define CREATE_TRACE_POINTS
+#include "ve2_trace.h"
+
 #define VE2_CERT_FW			"amdnpu/release_cert_ve2.elf"
 #define VE2_PROG_DATA_MEMORY_OFF	0x80000
 #define VE2_CERT_VERSION_OFF		0x50
@@ -811,12 +814,14 @@ static int ve2_part_start_cert(struct ve2_part *part, struct ve2_ctx *ctx)
 		hs_data[col].col = col;
 	}
 
+	trace_xdna_partition_init_start(ctx->id, part->start_col, part->num_col);
 	ret = ve2_aie_partition_initialize(part->aie_dev, VE2_AIE_INIT_RUNTIME,
 					   hs_data, part->num_col);
 	if (ret) {
 		XDNA_ERR(part->xdna, "partition 0x%x runtime init failed: %d", part->id, ret);
 		goto out;
 	}
+	trace_xdna_partition_init_done(ctx->id, part->start_col, part->num_col);
 
 	ret = ve2_aie_partition_wake_lead_uc(part->aie_dev);
 	if (ret)
@@ -1225,7 +1230,9 @@ static void ve2_part_scheduler(struct work_struct *work)
 
 	mutex_lock(&part->sched_lock);
 	if (part->torn_down)
-		goto out;
+		goto out_unlock;
+	if (part->active)
+		trace_xdna_sched_work_start(part->active->id, part->start_col, part->num_col);
 	if (ve2_part_take_aie_error(part) &&
 	    !ve2_part_report_aie_error_locked(part))
 		goto out;
@@ -1262,6 +1269,9 @@ static void ve2_part_scheduler(struct work_struct *work)
 			XDNA_ERR(part->xdna, "ring VE2 context switch failed: %d", ret);
 	}
 out:
+	if (part->active)
+		trace_xdna_sched_work_done(part->active->id, part->start_col, part->num_col);
+out_unlock:
 	mutex_unlock(&part->sched_lock);
 }
 
@@ -1399,6 +1409,7 @@ static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbo
 	}
 	ctx->id = id;
 
+	trace_xdna_hwctx_init_start(ctx->id, part->start_col, part->num_col);
 	mutex_lock(&part->sched_lock);
 	list_add_tail(&ctx->part_node, &part->contexts);
 	if (!part->active)
@@ -1415,6 +1426,7 @@ static int ve2_op_create_hw_context(struct mailbox *mb, const struct xdna_mailbo
 	resp.status = AIE4_MSG_STATUS_SUCCESS;
 	resp.hw_context_id = ctx->id;
 	resp.job_complete_msix_idx = part->id;
+	trace_xdna_hwctx_init_done(ctx->id, part->start_col, part->num_col);
 	ret = ve2_reply(msg, &resp, sizeof(resp));
 	if (ret) {
 		mutex_lock(&part->sched_lock);
@@ -1444,6 +1456,7 @@ static int ve2_op_destroy_hw_context(struct mailbox *mb, const struct xdna_mailb
 		return -ENOENT;
 	part = ctx->part;
 
+	trace_xdna_hwctx_fini_start(ctx->id, part->start_col, part->num_col);
 	mutex_lock(&part->sched_lock);
 	if (ctx->queued) {
 		list_del_init(&ctx->run_node);
@@ -1464,6 +1477,10 @@ static int ve2_op_destroy_hw_context(struct mailbox *mb, const struct xdna_mailb
 	xa_erase(&mb->ctxs, ctx->id);
 	/* The reset of a context that reported an AIE tile error destroys it here. */
 	ve2_restore_tile_error_locked(mb, ctx->id);
+	/* The queue indices count commands; they are unset if setup failed. */
+	trace_xdna_hwctx_fini_done(ctx->id,
+				   ctx->write_index ? READ_ONCE(*ctx->write_index) : 0,
+				   ctx->read_index ? READ_ONCE(*ctx->read_index) : 0);
 	ve2_ctx_free(ctx);
 	resp.status = AIE4_MSG_STATUS_SUCCESS;
 	return ve2_reply(msg, &resp, sizeof(resp));
@@ -1546,6 +1563,7 @@ int ve2_mbox_ring_doorbell(struct mailbox *mb, u32 hw_ctx_id)
 {
 	struct ve2_ctx *ctx;
 	struct ve2_part *part;
+	u64 wi;
 	int ret;
 
 	mutex_lock(&mb->lock);
@@ -1559,7 +1577,14 @@ int ve2_mbox_ring_doorbell(struct mailbox *mb, u32 hw_ctx_id)
 	mutex_lock(&part->sched_lock);
 	if (part->torn_down || !ctx->read_index) {
 		ret = -ENODEV;
-	} else if (part->active == ctx) {
+		goto out_sched;
+	}
+
+	/* The command being rung is the last one published. */
+	wi = READ_ONCE(*ctx->write_index);
+	trace_xdna_mgmt_schedule_cmd_start(ctx->id, part->start_col, wi);
+	trace_xdna_queue_write_index(ctx->id, wi - 1, wi);
+	if (part->active == ctx) {
 		ret = ve2_part_ring_locked(part);
 	} else {
 		if (!ctx->queued) {
@@ -1569,6 +1594,8 @@ int ve2_mbox_ring_doorbell(struct mailbox *mb, u32 hw_ctx_id)
 		ve2_part_schedule(part);
 		ret = 0;
 	}
+	trace_xdna_mgmt_schedule_cmd_done(ctx->id, part->start_col, wi);
+out_sched:
 	mutex_unlock(&part->sched_lock);
 out_mbox:
 	mutex_unlock(&mb->lock);
