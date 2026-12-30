@@ -423,7 +423,17 @@ expand(size_t size)
   // the data in cacheline will be flushed onto memory and pollute the output
   // from device. We perform a cache flush right after the BO is allocated to
   // avoid this issue.
-  if (m_type == AMDXDNA_BO_SHARE)
+  // A user pointer BO the device reaches at its user address (PASID), that is
+  // when paddr() is that address, is left to the driver: it faults the range
+  // in at the first submit and flushes the pages then, where the device does
+  // not snoop the CPU caches. Except memory it cannot fault in, a VM_PFNMAP or
+  // VM_IO mapping such as an mmap()ed dma-buf: the application syncs such a
+  // BO to the device itself before using it, an output BO it never wrote
+  // included, or dirty lines could be read stale or land over the device's
+  // results. Without PASID the driver pins the pages at creation and flushes
+  // nothing, so they are flushed here as for any BO.
+  bool driver_flushes = m_uptr && paddr() == reinterpret_cast<uint64_t>(m_uptr);
+  if (m_type == AMDXDNA_BO_SHARE && !driver_flushes)
     sync(direction::host2device, size, cur_sz);
 }
 

@@ -87,6 +87,19 @@ void TEST_io_runlist_throughput(device::id_type, std::shared_ptr<device>&, arg_t
 void TEST_io_runlist_bad_cmd(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_noop_io_with_dup_bo(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_io_with_ubuf_bo(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_refault_input(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_refault_output(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_invalidate_while_running(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_munmap_submit(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_df_bw_ubuf_munmap_chain(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_refault_pageout(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_df_bw_ubuf_refault_pageout(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_fork_device_cow(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_mprotect_readonly(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_ubuf_exit_inflight(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_ubuf_create_cost(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_df_bw_ubuf_pinned_pageout(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_io_ubuf_munmap_behind_timeout(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_write_to_readonly_uptr_bo(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_io_suspend_resume(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_vf_no_runtime_suspend(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1719,7 +1732,7 @@ std::vector<test_case> test_list {
     TEST_POSITIVE, {npu4}, {amdxdna}, TEST_preempt_elf_io, { IO_TEST_FORCE_PREEMPTION, 8 }
   },
   test_case{ "create and free user pointer bo", {},
-    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf, npu12}, {}, TEST_create_free_uptr_bo, {XCL_BO_FLAGS_HOST_ONLY, 0, 128}
+    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {}, TEST_create_free_uptr_bo, {XCL_BO_FLAGS_HOST_ONLY, 0, 128}
   },
   test_case{ "io test with user pointer BOs", {},
     TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {}, TEST_io_with_ubuf_bo, {}
@@ -1872,7 +1885,7 @@ std::vector<test_case> test_list {
     TEST_POSITIVE, {npu3, npu3vf}, {amdxdna}, TEST_npu_fw_time_monotonic, {}
   },
   test_case{ "NPU write to read-only user pointer BO is rejected", {},
-    TEST_NEGATIVE, {npu1, npu4, npu3, npu3vf, npu12}, {amdxdna}, TEST_write_to_readonly_uptr_bo, {}
+    TEST_NEGATIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_write_to_readonly_uptr_bo, {}
   },
   test_case{ "df_bw 1GB shim DMA loopback", {},
     TEST_POSITIVE, {npu4, npu3, npu3vf, npu12}, {}, TEST_df_bw, {}
@@ -1920,6 +1933,45 @@ std::vector<test_case> test_list {
   },
   test_case{ "io test TDR: context error resets one context while another is busy", {},
     TEST_POSITIVE, {npu3, npu3vf}, {}, TEST_tdr_ctx_error_while_busy, { 8000 }
+  },
+  test_case{ "df_bw loopback with a user pointer BO input refaulted after MADV_DONTNEED", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_io_ubuf_refault_input, {}
+  },
+  test_case{ "io test with user pointer BOs refaulted after MADV_DONTNEED on output", {},
+    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_io_ubuf_refault_output, {}
+  },
+  test_case{ "io test with user pointer BOs invalidated while commands run", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_io_ubuf_invalidate_while_running, {}
+  },
+  test_case{ "io test with user pointer BO munmap'ed before submit fails", {},
+    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_io_ubuf_munmap_submit, {}
+  },
+  test_case{ "df_bw runlist with the buffer between its two loopbacks munmap'ed right after submit", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_df_bw_ubuf_munmap_chain, {}
+  },
+  test_case{ "io test with file-backed user pointer BOs refaulted after MADV_PAGEOUT", {},
+    TEST_POSITIVE, {npu1}, {amdxdna}, TEST_io_ubuf_refault_pageout, {}
+  },
+  test_case{ "df_bw loopback on user pointer BOs refaulted after MADV_PAGEOUT", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_df_bw_ubuf_refault_pageout, {}
+  },
+  test_case{ "io test with user pointer BOs after fork, device write breaks copy-on-write", {},
+    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_io_ubuf_fork_device_cow, {}
+  },
+  test_case{ "io test with user pointer BO output left read-only fails", {},
+    TEST_POSITIVE, {npu1, npu4, npu3, npu3vf}, {amdxdna}, TEST_io_ubuf_mprotect_readonly, {}
+  },
+  test_case{ "ubuf BO owner exits with a command in flight", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_ubuf_exit_inflight, {}
+  },
+  test_case{ "ubuf BO munmap'ed right after submitting a command that times out", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_io_ubuf_munmap_behind_timeout, {}
+  },
+  test_case{ "ubuf BO creation cost for 1 GB buffers in different page states", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_ubuf_create_cost, {}
+  },
+  test_case{ "df_bw loopback on pinned user pointer BOs (force_iova) after MADV_PAGEOUT", {},
+    TEST_POSITIVE, {npu4, npu3, npu3vf}, {amdxdna}, TEST_df_bw_ubuf_pinned_pageout, {}
   },
 };
 
