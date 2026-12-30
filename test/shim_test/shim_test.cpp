@@ -116,6 +116,7 @@ void TEST_io_aie_reg(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_query_npu_load(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_dpm_noop_no_qos(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_dpm_power_modes(device::id_type, std::shared_ptr<device>&, arg_type&);
+void TEST_power_mode_across_vfs(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_dpm_refcount_scaling(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_certlog_attach_detach(device::id_type, std::shared_ptr<device>&, arg_type&);
 void TEST_certlog_multi_uc(device::id_type, std::shared_ptr<device>&, arg_type&);
@@ -1920,6 +1921,10 @@ std::vector<test_case> test_list {
   },
   test_case{ "io test TDR: context error resets one context while another is busy", {},
     TEST_POSITIVE, {npu3, npu3vf}, {}, TEST_tdr_ctx_error_while_busy, { 8000 }
+  },
+  // Needs the native driver; a virtio-gpu guest has no physfn.
+  test_case{ "power mode: VFs report the highest mode any VF requests", {},
+    TEST_POSITIVE, {npu3vf}, {amdxdna}, TEST_power_mode_across_vfs, {}
   },
 };
 

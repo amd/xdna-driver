@@ -130,6 +130,7 @@ enum aie4_msg_runtime_config_type {
 	AIE4_RUNTIME_CONFIG_CONFIGURE_DPM_BW		= 0x16,
 	AIE4_RUNTIME_CONFIG_DPM_CAP_PERCENT_TABLE	= 0x18,
 	AIE4_RUNTIME_CONFIG_DPM_PWR_OVR_PERCENT_TABLE	= 0x19,
+	AIE4_RUNTIME_CONFIG_POWER_OVERRIDE_STATUS	= 0x1C,
 	AIE4_MAX_RUNTIME_CONFIG
 };
 
@@ -844,6 +845,20 @@ struct aie4_msg_get_dpm_bw_req {
 struct aie4_msg_get_dpm_bw_resp {
 	enum aie4_msg_status status;
 	struct aie4_msg_runtime_config_configure_dpm_bw cfg;
+} __packed;
+
+/*
+ * AIE4_RUNTIME_CONFIG_POWER_OVERRIDE_STATUS is get-only. @power_mode is the
+ * mode firmware applies, the highest override requested by any VF, encoded as
+ * in struct aie4_msg_power_override_req.
+ */
+struct aie4_msg_get_power_override_req {
+	__u32 type;
+} __packed;
+
+struct aie4_msg_get_power_override_resp {
+	enum aie4_msg_status status;
+	__u32 power_mode;
 } __packed;
 
 struct aie4_msg_runtime_config_fw_log_level {

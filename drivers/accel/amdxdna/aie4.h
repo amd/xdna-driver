@@ -276,6 +276,7 @@ int aie4_get_dpm_compute_params(struct amdxdna_dev_hdl *ndev,
 				struct aie4_msg_runtime_config_configure_dpm *cfg);
 int aie4_get_dpm_bw_params(struct amdxdna_dev_hdl *ndev,
 			   struct aie4_msg_runtime_config_configure_dpm_bw *cfg);
+int aie4_get_power_override(struct amdxdna_dev_hdl *ndev, u8 *power_mode);
 void aie4_set_dpm_cap_percent_table(struct amdxdna_dev_hdl *ndev);
 void aie4_set_dpm_compute_params(struct amdxdna_dev_hdl *ndev);
 void aie4_set_dpm_pwr_ovr_percent_table(struct amdxdna_dev_hdl *ndev);
@@ -319,6 +320,7 @@ enum aie4_fw_feature {
 	AIE4_DPM_PWR_OVR_TABLE,
 	AIE4_GET_NPUFW_TIME,
 	AIE4_QUERY_DPM_LEVEL,
+	AIE4_POWER_OVR_STATUS,
 	AIE4_FEATURE_MAX
 };
 

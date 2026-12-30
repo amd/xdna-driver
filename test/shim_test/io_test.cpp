@@ -2660,6 +2660,91 @@ TEST_dpm_power_modes(device::id_type id, std::shared_ptr<device>& sdev, arg_type
   set_power_mode(dev, POWER_MODE_DEFAULT);
 }
 
+namespace {
+
+int
+get_power_mode(device* dev)
+{
+  return static_cast<int>(device_query<query::performance_mode>(dev));
+}
+
+void
+verify_power_mode(device* dev, int expected, const std::string& who)
+{
+  int mode = get_power_mode(dev);
+  if (mode != expected)
+    throw std::runtime_error(who + " reports power mode " + std::to_string(mode) +
+      ", expected " + std::to_string(expected));
+}
+
+// Another VF of the same PF as the VF at sysfs, or nullptr if there is none.
+std::shared_ptr<device>
+find_sibling_vf(device::id_type id, const std::string& sysfs)
+{
+  const auto pf = std::filesystem::canonical(sysfs + "/physfn");
+  auto n = get_total_devices(true).first;
+  for (device::id_type i = 0; i < n; i++) {
+    if (i == id)
+      continue;
+    try {
+      auto other = get_userpf_device(i);
+      if (!dev_filter_is_npu3vf(i, other.get()))
+        continue;
+      std::error_code ec;
+      if (std::filesystem::canonical(get_device_sysfs(other.get()) + "/physfn", ec) == pf)
+        return other;
+    } catch (const std::exception&) {
+      continue;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+/*
+ * Firmware applies the highest power mode requested by any VF of a PF, and
+ * every VF reports the mode applied rather than its own request. Raise this
+ * VF to POWER_MODE_TURBO, check that another VF reports it too, and that both
+ * go back to the mode the other VFs request once this VF drops its request.
+ */
+void
+TEST_power_mode_across_vfs(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
+{
+  auto dev = sdev.get();
+  const std::string sysfs = get_device_sysfs(dev);
+
+  /* A VF passed through to a VM has no PF in the guest. */
+  if (access((sysfs + "/physfn").c_str(), F_OK))
+    throw test_skip("PF is not visible: the VF is passed through to a VM");
+  auto sibling = find_sibling_vf(id, sysfs);
+  if (!sibling)
+    throw test_skip("no other VF of the same PF");
+  auto other = sibling.get();
+
+  /* With no request from this VF, the highest mode the other VFs request. */
+  set_power_mode(dev, POWER_MODE_DEFAULT);
+  int base = get_power_mode(other);
+  if (base == POWER_MODE_TURBO)
+    throw test_skip("another VF requests POWER_MODE_TURBO");
+
+  set_power_mode(dev, POWER_MODE_TURBO);
+  try {
+    /* An older driver or firmware reports each VF's own request. */
+    if (get_power_mode(other) == base)
+      throw test_skip("driver or firmware does not report the power mode applied");
+    verify_power_mode(other, POWER_MODE_TURBO, "other VF");
+    verify_power_mode(dev, POWER_MODE_TURBO, "this VF");
+  } catch (...) {
+    set_power_mode(dev, POWER_MODE_DEFAULT);
+    throw;
+  }
+
+  set_power_mode(dev, POWER_MODE_DEFAULT);
+  verify_power_mode(other, base, "other VF after this VF dropped its request");
+  verify_power_mode(dev, base, "this VF after it dropped its request");
+}
+
 void
 TEST_dpm_refcount_scaling(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
 {

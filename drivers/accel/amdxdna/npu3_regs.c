@@ -60,6 +60,7 @@ static const struct amdxdna_fw_feature_tbl npu3_fw_feature_table[] = {
 	{ .features = BIT_U64(AIE4_CONFIGURE_DPM), .major = 6, .min_minor = 15 },
 	{ .features = BIT_U64(AIE4_DPM_BW_BUSYNESS), .major = 6, .min_minor = 15 },
 	{ .features = BIT_U64(AIE4_DPM_PWR_OVR_TABLE), .major = 6, .min_minor = 15 },
+	{ .features = BIT_U64(AIE4_POWER_OVR_STATUS), .major = 6, .min_minor = 18 },
 	{ 0 }
 };
 
