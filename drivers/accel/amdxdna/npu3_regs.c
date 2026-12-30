@@ -54,6 +54,7 @@ static const struct amdxdna_fw_feature_tbl npu3_fw_feature_table[] = {
 	{ .features = BIT_U64(AIE4_APP_HEALTH), .major = 6, .min_minor = 0 },
 	{ .features = BIT_U64(AIE4_GET_NPUFW_TIME), .major = 6, .min_minor = 0 },
 	{ .features = BIT_U64(AIE4_QUERY_DPM_LEVEL), .major = 6, .min_minor = 0 },
+	{ .features = BIT_U64(AIE4_FW_TRACE_VF), .major = 6, .min_minor = 18 },
 	{ .features = BIT_U64(AIE4_POWER_HINT), .major = 6, .min_minor = 15 },
 	{ .features = BIT_U64(AIE4_DPM_CAP_TABLE), .major = 6, .min_minor = 15 },
 	{ .features = BIT_U64(AIE4_CTX_DPM_QOS), .major = 6, .min_minor = 15 },
