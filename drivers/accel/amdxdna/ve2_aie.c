@@ -175,6 +175,22 @@ int ve2_aie_priv_write(struct device *aie_dev, size_t offset, size_t size, void 
 	return ret < 0 ? ret : 0;
 }
 
+/*
+ * Dump every tile of the partition into @buf, column by column, 1 MB per tile.
+ * Registers the AIE driver does not dump read as zero.
+ *
+ * The AIE driver masks the partition's interrupts first, completion included,
+ * and does not unmask them. The next runtime initialization does.
+ */
+int ve2_aie_coredump(struct device *aie_dev, size_t size, void *buf)
+{
+	int ret;
+
+	ret = aie_partition_coredump(aie_dev, size, buf);
+	/* A successful dump returns its size. */
+	return ret < 0 ? ret : 0;
+}
+
 static_assert((u32)AIE_MEM_MOD == VE2_AIE_ERROR_MODULE_MEMORY);
 static_assert((u32)AIE_CORE_MOD == VE2_AIE_ERROR_MODULE_CORE);
 static_assert((u32)AIE_PL_MOD == VE2_AIE_ERROR_MODULE_PL);

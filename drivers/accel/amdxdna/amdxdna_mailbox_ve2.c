@@ -13,8 +13,8 @@
  * Implemented here: firmware identity, CERT version, AIE geometry, the
  * partition and hardware-context opcodes, the CERT opcode timeout, and CERT
  * fault reports handed to aie4_handle_dev_event(), the CERT log and debug
- * buffers, the AIE tile register & memory access, and AIE tile errors reported
- * to the shared amdxdna_error decode as a device would.
+ * buffers, the AIE tile register & memory access, the AIE core dump, and AIE
+ * tile errors reported to the shared amdxdna_error decode as a device would.
  *
  * CREATE_PARTITION takes or shares an AIE column-range partition, while
  * CREATE_HW_CONTEXT creates a logical context with its own HSA queue. CERT
@@ -33,9 +33,12 @@
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/sched/mm.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 
@@ -44,6 +47,7 @@
 #include "aie4.h"
 #include "aie4_msg_priv.h"
 #include "ve2.h"
+#include "amdxdna_coredump.h"
 #include "amdxdna_drv.h"
 #include "amdxdna_error.h"
 #include "amdxdna_mailbox.h"
@@ -1718,6 +1722,89 @@ static int ve2_op_rw_access(struct mailbox *mb, const struct xdna_mailbox_msg *m
 	return ve2_reply(msg, &resp, sizeof(resp));
 }
 
+/*
+ * Allocate the buffer the AIE driver dumps a partition into. Context recovery
+ * dumps under dev_lock, where memory reclaim could wait for the jobs of the
+ * context being recovered, so this must not reclaim. __vmalloc() allocates page
+ * tables with GFP_KERNEL whatever its flags, hence the noreclaim scope;
+ * __GFP_NOMEMALLOC keeps the buffer itself out of the memory reserves.
+ */
+static void *ve2_coredump_buf_alloc(size_t size)
+{
+	unsigned int flags = memalloc_noreclaim_save();
+	void *buf;
+
+	buf = __vmalloc(size, GFP_NOWAIT | __GFP_NOMEMALLOC);
+	memalloc_noreclaim_restore(flags);
+	return buf;
+}
+
+/*
+ * Dump all tiles of the context's partition. The buffer list has one 1 MB chunk
+ * per tile, column by column. The AIE driver only dumps a whole partition into
+ * one buffer, so dump into a temporary one and copy each tile to its chunk.
+ *
+ * Like a tile access, this needs the context to be the one on the partition.
+ * A context dumped while it still runs gets no completion interrupt until its
+ * CERT is started again, see ve2_aie_coredump().
+ */
+static int ve2_op_coredump(struct mailbox *mb, const struct xdna_mailbox_msg *msg)
+{
+	const struct aie4_msg_aie4_coredump_req *req = (const void *)msg->send_data;
+	const struct amdxdna_coredump_buf_entry *list;
+	struct aie4_msg_aie4_coredump_resp resp = { };
+	struct ve2_part *part;
+	struct ve2_ctx *ctx;
+	size_t size;
+	void *buf;
+	int ret;
+	u32 i;
+
+	if (msg->send_size < sizeof(*req))
+		return -EINVAL;
+
+	ctx = xa_load(&mb->ctxs, req->context_id);
+	if (!ctx)
+		return -ENOENT;
+
+	part = ctx->part;
+	list = (const void *)(uintptr_t)req->buffer_list_addr;
+	if (!list || req->num_buffers != part->num_col * mb->dev_info.rows)
+		return -EINVAL;
+
+	for (i = 0; i < req->num_buffers; i++) {
+		if (!list[i].buf_addr || list[i].buf_size < SZ_1M)
+			return -EINVAL;
+	}
+
+	size = (size_t)req->num_buffers * SZ_1M;
+	buf = ve2_coredump_buf_alloc(size);
+	if (!buf) {
+		XDNA_ERR(mb->xdna, "no memory for a %zu byte core dump", size);
+		return -ENOMEM;
+	}
+
+	mutex_lock(&part->sched_lock);
+	if (part->torn_down)
+		ret = -ENODEV;
+	else if (part->active != ctx)
+		ret = -EBUSY;
+	else
+		ret = ve2_aie_coredump(part->aie_dev, size, buf);
+	mutex_unlock(&part->sched_lock);
+
+	for (i = 0; !ret && i < req->num_buffers; i++)
+		memcpy((void *)(uintptr_t)list[i].buf_addr, buf + (size_t)i * SZ_1M, SZ_1M);
+	vfree(buf);
+	if (ret) {
+		XDNA_ERR(mb->xdna, "core dump of VE2 context %u failed: %d", ctx->id, ret);
+		return ret;
+	}
+
+	resp.status = AIE4_MSG_STATUS_SUCCESS;
+	return ve2_reply(msg, &resp, sizeof(resp));
+}
+
 bool xdna_mailbox_channel_alive(struct mailbox_channel *mb_chann)
 {
 	return mb_chann && mb_chann->started;
@@ -1773,6 +1860,9 @@ int xdna_mailbox_send_msg(struct mailbox_channel *mailbox_chann,
 		break;
 	case AIE4_MSG_OP_AIE_RW_ACCESS:
 		ret = ve2_op_rw_access(mb, msg);
+		break;
+	case AIE4_MSG_OP_AIE_COREDUMP:
+		ret = ve2_op_coredump(mb, msg);
 		break;
 	default:
 		XDNA_DBG(mb->xdna, "VE2 opcode 0x%x is not implemented", msg->opcode);
