@@ -74,6 +74,7 @@ int ve2_aie_write(struct device *aie_dev, u32 col, u32 row, size_t offset,
 		  size_t size, void *buf);
 int ve2_aie_priv_read(struct device *aie_dev, size_t offset, size_t size, void *buf);
 int ve2_aie_priv_write(struct device *aie_dev, size_t offset, size_t size, void *buf);
+int ve2_aie_coredump(struct device *aie_dev, size_t size, void *buf);
 int ve2_aie_register_error_cb(struct device *aie_dev, ve2_aie_error_cb_fn cb, void *priv);
 void ve2_aie_unregister_error_cb(struct device *aie_dev);
 struct ve2_aie_errors *ve2_aie_get_errors(struct device *aie_dev);
