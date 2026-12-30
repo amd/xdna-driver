@@ -1,0 +1,271 @@
+# Manually bump the xrt submodule to the latest commit on Xilinx/XRT and
+# open (or update) a pull request.
+#
+# Each run resets the head branch to the tip of base_branch, commits the
+# new xrt pin, force-pushes the head branch, and creates or updates the
+# PR. The head defaults to test_xrtupdate_<base_branch>, so ve2_accel and
+# main get separate branches. The head branch must already exist; this
+# workflow never creates one.
+#
+# This file must exist on the repository default branch before the
+# "Run workflow" button lists it.
+name: Update XRT submodule
+
+on:
+  workflow_dispatch:
+    inputs:
+      xrt_branch:
+        description: "Xilinx/XRT branch whose tip is the latest commit"
+        required: false
+        default: master
+        type: string
+      xrt_sha:
+        description: "Optional full 40-character XRT commit. Overrides xrt_branch."
+        required: false
+        default: ""
+        type: string
+      base_branch:
+        description: "xdna-driver branch the pull request targets"
+        required: false
+        default: ve2_accel
+        type: string
+      head_branch:
+        description: "Leave empty to use test_xrtupdate_<base_branch>. That branch must already exist, and it must not be the base branch."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-xrt-${{ inputs.head_branch || format('test_xrtupdate_{0}', inputs.base_branch || 've2_accel') }}
+  cancel-in-progress: false
+
+jobs:
+  update-xrt:
+    runs-on: ubuntu-latest
+    steps:
+      # Inputs reach the shell only through env vars, and only after they
+      # have been checked here. Nothing later interpolates ${{ inputs.* }}
+      # into a script.
+      - name: Validate inputs
+        id: inputs
+        env:
+          BASE: ${{ inputs.base_branch || 've2_accel' }}
+          HEAD_BRANCH: ${{ inputs.head_branch }}
+          XRT_BRANCH: ${{ inputs.xrt_branch || 'master' }}
+          XRT_SHA: ${{ inputs.xrt_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          # Accept only plain branch names. A "refs/" or "heads/" prefix is
+          # rejected because checkout resolves it to the same branch as the
+          # bare name, which would defeat the base/head comparison below.
+          check_name() {
+            local label="$1" value="$2"
+            if [[ ! "${value}" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] \
+               || [[ "${value}" == refs/* || "${value}" == heads/* ]] \
+               || ! git check-ref-format "refs/heads/${value}"; then
+              echo "${label} is not a plain branch name" >&2
+              exit 1
+            fi
+          }
+          check_name base_branch "${BASE}"
+          check_name xrt_branch "${XRT_BRANCH}"
+
+          # One head branch per base, so a run for main cannot overwrite the
+          # branch used for ve2_accel.
+          if [[ -z "${HEAD_BRANCH}" ]]; then
+            HEAD_BRANCH="test_xrtupdate_${BASE}"
+            echo "head_branch not set; using ${HEAD_BRANCH}"
+          fi
+          check_name head_branch "${HEAD_BRANCH}"
+
+          if [[ -n "${XRT_SHA}" && ! "${XRT_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "xrt_sha must be a full 40-character commit id" >&2
+            exit 1
+          fi
+
+          # head_branch is force-pushed, so it must never be the base or the
+          # default branch.
+          if [[ "${HEAD_BRANCH}" == "${BASE}" ]]; then
+            echo "head_branch must differ from base_branch" >&2
+            exit 1
+          fi
+          if [[ "${HEAD_BRANCH}" == "${DEFAULT_BRANCH}" ]]; then
+            echo "head_branch must not be the default branch" >&2
+            exit 1
+          fi
+
+          {
+            echo "base=${BASE}"
+            echo "head=${HEAD_BRANCH}"
+            echo "xrt_branch=${XRT_BRANCH}"
+            echo "xrt_sha=${XRT_SHA,,}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.inputs.outputs.base }}
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Resolve XRT commit
+        id: xrt
+        env:
+          BASE: ${{ steps.inputs.outputs.base }}
+          HEAD_BRANCH: ${{ steps.inputs.outputs.head }}
+          XRT_BRANCH: ${{ steps.inputs.outputs.xrt_branch }}
+          XRT_SHA: ${{ steps.inputs.outputs.xrt_sha }}
+        run: |
+          set -euo pipefail
+
+          # Both branches must already exist. This workflow updates the head;
+          # it does not create it.
+          git ls-remote --exit-code --heads origin "refs/heads/${BASE}" >/dev/null \
+            || { echo "base_branch '${BASE}' was not found in this repository" >&2; exit 1; }
+          git ls-remote --exit-code --heads origin "refs/heads/${HEAD_BRANCH}" >/dev/null \
+            || { echo "head branch '${HEAD_BRANCH}' does not exist. Create it once from '${BASE}'; this workflow only updates existing branches." >&2; exit 1; }
+
+          if [[ -n "${XRT_SHA}" ]]; then
+            # Make sure the hash is a real commit in Xilinx/XRT before it is
+            # written into the gitlink.
+            SHA="${XRT_SHA}"
+            TMP=$(mktemp -d)
+            git init -q "${TMP}"
+            if ! git -C "${TMP}" fetch -q --depth 1 https://github.com/Xilinx/XRT.git "${SHA}" 2>/dev/null \
+               || [[ "$(git -C "${TMP}" cat-file -t FETCH_HEAD)" != "commit" ]] \
+               || [[ "$(git -C "${TMP}" rev-parse FETCH_HEAD)" != "${SHA}" ]]; then
+              echo "xrt_sha ${SHA} is not a commit in https://github.com/Xilinx/XRT" >&2
+              exit 1
+            fi
+            rm -rf "${TMP}"
+            echo "Using verified XRT commit ${SHA}"
+          else
+            SHA=$(git ls-remote https://github.com/Xilinx/XRT.git "refs/heads/${XRT_BRANCH}" | awk '{print $1}')
+            if [[ -z "${SHA}" ]]; then
+              echo "Branch '${XRT_BRANCH}' was not found on https://github.com/Xilinx/XRT" >&2
+              exit 1
+            fi
+            echo "Latest commit on Xilinx/XRT ${XRT_BRANCH}: ${SHA}"
+          fi
+
+          CURRENT=$(git rev-parse "HEAD:xrt")
+          echo "Current xrt pin on ${BASE}: ${CURRENT}"
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "current=${CURRENT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Update submodule and open pull request
+        if: steps.xrt.outputs.sha != steps.xrt.outputs.current
+        env:
+          SHA: ${{ steps.xrt.outputs.sha }}
+          CURRENT: ${{ steps.xrt.outputs.current }}
+          BASE: ${{ steps.inputs.outputs.base }}
+          BRANCH: ${{ steps.inputs.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHORT="${SHA:0:12}"
+
+          # Same check as "Validate inputs"; repeated here because the next
+          # commands force-push BRANCH.
+          if [[ "${BRANCH}" == "${BASE}" ]]; then
+            echo "head_branch must differ from base_branch" >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "${BRANCH}"
+          # Record the new gitlink. This does not clone Xilinx/XRT.
+          git update-index --add --cacheinfo "160000,${SHA},xrt"
+          git commit -m "$(cat <<EOF
+          Update XRT submodule to ${SHORT}
+
+          Move the xrt gitlink from ${CURRENT} to ${SHA}.
+          https://github.com/Xilinx/XRT/commit/${SHA}
+
+          Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          EOF
+          )"
+
+          # ${BRANCH} is rebuilt from the tip of ${BASE} on every run, so
+          # overwriting it is intended. A plain force is used because the
+          # checkout does not fetch ${BRANCH}, which makes --force-with-lease
+          # reject the second and later runs as stale.
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+
+          BODY=$(cat <<EOF
+          ## Summary
+          - Updates the \`xrt\` submodule to [${SHORT}](https://github.com/Xilinx/XRT/commit/${SHA}).
+          - Previous pin: \`${CURRENT}\`
+          - New pin: \`${SHA}\`
+
+          Opened by the **Update XRT submodule** workflow.
+          EOF
+          )
+
+          # Look the PR up by base and by head qualified with this repository's
+          # owner, so a fork PR that uses the same branch name is not matched.
+          EXISTING=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open \
+            -f base="${BASE}" \
+            -f head="${GITHUB_REPOSITORY_OWNER}:${BRANCH}" \
+            --jq '.[0].number // empty')
+
+          if [[ -n "${EXISTING}" ]]; then
+            gh pr edit "${EXISTING}" \
+              --title "Update XRT submodule to ${SHORT}" \
+              --body "${BODY}"
+            URL=$(gh pr view "${EXISTING}" --json url --jq .url)
+            echo "Updated existing pull request ${URL}"
+          else
+            URL=$(gh pr create \
+              --base "${BASE}" \
+              --head "${BRANCH}" \
+              --title "Update XRT submodule to ${SHORT}" \
+              --body "${BODY}")
+            echo "Opened pull request ${URL}"
+          fi
+
+          {
+            echo "### XRT submodule update"
+            echo "- Base: \`${BASE}\`"
+            echo "- Previous: \`${CURRENT}\`"
+            echo "- New: \`${SHA}\`"
+            echo "- Pull request: ${URL}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Already up to date
+        if: steps.xrt.outputs.sha == steps.xrt.outputs.current
+        env:
+          SHA: ${{ steps.xrt.outputs.sha }}
+          BASE: ${{ steps.inputs.outputs.base }}
+          BRANCH: ${{ steps.inputs.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "xrt on ${BASE} is already ${SHA}. No pull request opened."
+
+          # A PR left over from an earlier run is no longer needed. Same
+          # base and owner-qualified head lookup as above.
+          STALE=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open \
+            -f base="${BASE}" \
+            -f head="${GITHUB_REPOSITORY_OWNER}:${BRANCH}" \
+            --jq '.[0].number // empty')
+          if [[ -n "${STALE}" ]]; then
+            gh pr close "${STALE}" \
+              --comment "Closing: \`xrt\` on \`${BASE}\` is already at ${SHA}."
+            echo "Closed stale pull request #${STALE}"
+          fi
+
+          {
+            echo "### XRT submodule update"
+            echo "\`xrt\` on \`${BASE}\` is already \`${SHA}\`. No pull request opened."
+          } >> "${GITHUB_STEP_SUMMARY}"
