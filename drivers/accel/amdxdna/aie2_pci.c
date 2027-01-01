@@ -387,7 +387,7 @@ static int aie2_hw_start(struct amdxdna_dev *xdna)
 	if (!chann) {
 		XDNA_ERR(xdna, "failed to alloc channel");
 		ret = -ENODEV;
-		goto disable_dev;
+		goto free_mailbox;
 	}
 
 	/* Firmware-initiated message IDs start at AIE2_ASYNC_MSG_START_ID. */
@@ -479,6 +479,9 @@ fini_smu:
 free_channel:
 	/* NULL once published, as aie_destroy_mgmt_chann() has freed it. */
 	xdna_mailbox_free_channel(chann);
+free_mailbox:
+	drmm_kfree(&xdna->ddev, ndev->mbox);
+	ndev->mbox = NULL;
 disable_dev:
 	pci_disable_device(pdev);
 
