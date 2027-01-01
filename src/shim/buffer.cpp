@@ -390,6 +390,23 @@ buffer(const pdev& dev, xrt_core::shared_handle::export_handle ehdl)
 
   mmap_drm_bo(bo.get());
   m_bos.push_back(std::move(bo));
+
+  // The exporter may fill this mapping's PTEs only on a CPU fault (udmabuf,
+  // TTM, the CMA heap), and mmap() does not populate a VM_PFNMAP mapping, even
+  // MAP_LOCKED. With PASID the device reaches the buffer through this mapping,
+  // as paddr() is then its address, and neither it nor the driver faults it
+  // in. The sync below faults every page in where it flushes the caches
+  // (aie2), but does nothing on the coherent parts (npu3): touch every page
+  // for them. With PASID off paddr() is the BO's DMA address, and the device
+  // does not use the mapping.
+  if (paddr() == reinterpret_cast<uint64_t>(vaddr())) {
+    auto p = static_cast<volatile const char *>(vaddr());
+    for (size_t off = 0; off < m_total_size; off += page_size)
+      (void)p[off];
+  }
+  // Write back what the CPU may hold dirty, such as the zeroes of new pages,
+  // as for a created buffer, see expand().
+  sync(direction::host2device, m_total_size, 0);
   shim_debug("Imported %s", describe().c_str());
 }
 

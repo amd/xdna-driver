@@ -644,25 +644,6 @@ static void amdxdna_gem_dev_obj_free(struct drm_gem_object *gobj)
 	amdxdna_gem_destroy_obj(abo);
 }
 
-static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
-				      struct vm_area_struct *vma)
-{
-	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
-	struct amdxdna_umap *mapp;
-
-	down_write(&xdna->notifier_lock);
-	if (abo->hmm_ctx && list_empty(&abo->node))
-		list_add_tail(&abo->node, &abo->hmm_ctx->bo_invalid_list);
-	abo->mem.map_invalid = true;
-	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
-		if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
-			mapp->invalid = true;
-			break;
-		}
-	}
-	up_write(&xdna->notifier_lock);
-}
-
 static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,
 				struct vm_area_struct *vma)
 {
@@ -686,7 +667,14 @@ static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,
 			return ret;
 		}
 
-		amdxdna_mark_mapp_invalid(abo, vma);
+		/*
+		 * Do not mark the range invalid for the next submit to fault it
+		 * in: exporters map it VM_PFNMAP (TTM, udmabuf, the dma-buf
+		 * heaps), which hmm_range_fault() refuses. Most of them fill the
+		 * PTEs only on a CPU fault, and MAP_LOCKED does not populate such
+		 * a VMA: with PASID, user space faults the mapping in before the
+		 * device uses it.
+		 */
 
 		/* Drop the reference drm_gem_mmap_obj() acquired.*/
 		amdxdna_gem_put_obj(abo);
